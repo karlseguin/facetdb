@@ -18,50 +18,7 @@ pub fn main(init: std.process.Init) !void {
     });
 
     try db.update();
-
-    {
-        const idx1 = fdb.Index.init();
-        defer idx1.deinit();
-
-        for (0..100000) |i| {
-            idx1.add(@intCast(i));
-        }
-
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const serialized = try idx1.serialize(arena.allocator());
-        try db.storage.insertIndex("idx-1", serialized);
-    }
-
-    {
-        const idx2 = fdb.Index.init();
-        defer idx2.deinit();
-
-        for (0..100000) |i| {
-            if (i % 3 == 0) {
-                continue;
-            }
-            idx2.add(@intCast(i));
-        }
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const serialized = try idx2.serialize(arena.allocator());
-        try db.storage.insertIndex("idx-2", serialized);
-    }
-
-    const idx1 = (try db.getIndex("idx-1")).?;
-    const idx2 = (try db.getIndex("idx-2")).?;
-
-    const C: usize = 10000;
-    const start = std.Io.Clock.Timestamp.now(init.io, .real);
-    for (0..C) |_| {
-        if (idx1.intersectCount(idx2) != 66666) {
-            std.debug.print("{d}\n", .{idx1.intersectCount(idx2)});
-            return error.Fail;
-        }
-    }
-    const end = std.Io.Clock.Timestamp.now(init.io, .real);
-    std.debug.print("{d} {d}\n", .{ idx1.intersectCount(idx2), @divTrunc(end.raw.toNanoseconds() - start.raw.toNanoseconds(), C) });
+    try db.query(&.{"category:tea/green"});
 }
 
 const Facet = struct {

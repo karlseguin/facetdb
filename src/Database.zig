@@ -48,6 +48,35 @@ pub fn deinit(self: *Database) void {
     allocator.destroy(self);
 }
 
+pub fn query(self: *Database, facet_names: []const []const u8) !void {
+    // WIP
+    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+
+    var len: usize = 0;
+    const arcs = try arena.alloc(*Index.Arc, facet_names.len);
+
+    defer for (arcs[0..len]) |arc| {
+        self.indexes.release(arc);
+    };
+
+    for (facet_names) |name| {
+        arcs[len] = (try self.indexes.get(name)) orelse continue;
+        len += 1;
+    }
+
+    if (len == 0) {
+        return;
+    }
+    var result = arcs[0].index;
+    for (arcs[1..len]) |arc| {
+        result = try result.intersect(arc.index);
+    }
+    std.debug.print("{f}", .{result});
+}
+
 pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
     // TODO: facet name.len + value.len < std.math.maxInt(u16) - 1
     try self.storage.queueUpsert(self.allocator, id, facets);

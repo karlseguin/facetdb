@@ -119,6 +119,7 @@ pub fn getPendingDocuments(self: *Storage) !PendingDocumentIterator {
             return .{
                 .it = it,
                 .doc_cf = self.doc_cf,
+                .idx_cf = self.idx_cf,
                 .pending_cf = self.pending_upgrade_cf,
             };
         }
@@ -138,6 +139,7 @@ pub fn getPendingDocuments(self: *Storage) !PendingDocumentIterator {
 
     return .{
         .doc_cf = self.doc_cf,
+        .idx_cf = self.idx_cf,
         .pending_cf = self.pending_upgrade_cf,
         .it = try self.iterator(self.pending_upgrade_cf),
     };
@@ -285,6 +287,7 @@ const Iterator = struct {
 const PendingDocumentIterator = struct {
     it: Iterator,
     doc_cf: *c.tidesdb_column_family_t,
+    idx_cf: *c.tidesdb_column_family_t,
     pending_cf: *c.tidesdb_column_family_t,
 
     const Action = union(enum) {
@@ -397,6 +400,14 @@ const PendingDocumentIterator = struct {
         const start = [1]u8{0};
         try check(c.tidesdb_txn_delete_range(self.it.txn, self.pending_cf, &start, 1, null, 0));
     }
+
+    pub fn saveIndex(self: *const PendingDocumentIterator, name: []const u8, data: []const u8) !void {
+        try check(c.tidesdb_txn_put(self.it.txn, self.idx_cf, name.ptr, name.len, data.ptr, data.len, 0));
+    }
+
+    pub fn deleteIndex(self: *const PendingDocumentIterator, name: []const u8) !void {
+        try check(c.tidesdb_txn_delete(self.it.txn, self.idx_cf, name.ptr, name.len));
+    }
 };
 
 pub const FacetKeys = struct {
@@ -417,5 +428,20 @@ pub const FacetKeys = struct {
         }
         self.pos = start + len;
         return self.buf[start..self.pos];
+    }
+
+    pub fn contains(self: *FacetKeys, needle: []const u8) bool {
+        // todo: if facets were sorted, this would be faster
+        // or..indexOf ?
+        const restore = self.pos;
+        defer self.pos = restore;
+        self.pos = 0;
+
+        while (true) {
+            const value = (self.next() catch return false) orelse return false;
+            if (std.mem.eql(u8, needle, value)) {
+                return true;
+            }
+        }
     }
 };
