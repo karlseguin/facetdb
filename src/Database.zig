@@ -50,11 +50,11 @@ pub fn deinit(self: *Database) void {
     allocator.destroy(self);
 }
 
-// pub fn getFacets(self: *Database) !FacetIterator {
-//     return .{
-//         .it = try self.storage.getIndexes(),
-//     };
-// }
+pub fn getFacets(self: *Database, opts: Index.IteratorOpts) !FacetIterator {
+    return .{
+        .it = try self.indexes.iterator(opts),
+    };
+}
 
 // pub fn query(self: *Database, q: *fdb.Query) !void {
 //     // WIP
@@ -129,27 +129,20 @@ const Pending = extern struct {
     facets: fdb.Facets,
 };
 
-// pub const FacetIterator = struct {
-//     it: Storage.Iterator,
-//     key: ?[*]u8 = null,
+pub const FacetIterator = struct {
+    it: Index.Lookup.Iterator,
 
-//     pub fn deinit(self: *FacetIterator) void {
-//         Storage.free(self.key);
-//         self.it.deinit();
-//     }
+    pub fn deinit(self: *FacetIterator) void {
+        self.it.deinit();
+    }
 
-//     pub fn next(self: *FacetIterator) !?struct { name: []const u8, value: []const u8 } {
-//         var it = &self.it;
-//         if (it.next() == false) {
-//             return null;
-//         }
-//         Storage.free(self.key);
-//         self.key = null;
-
-//         const key = try it.key();
-
-//         self.key = key.ptr;
-//         const i = std.mem.indexOfScalar(u8, key, 0) orelse return error.InvalidFacet;
-//         return .{ .name = key[0..i], .value = key[i + 1 ..] };
-//     }
-// };
+    // name and value are valid until deinit
+    pub fn next(self: *FacetIterator) ?struct { name: []const u8, value: []const u8, count: u64 } {
+        const set = self.it.next() orelse return null;
+        return .{
+            .name = set.facetName(),
+            .value = set.facetValue(),
+            .count = set.count(),
+        };
+    }
+};

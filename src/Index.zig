@@ -7,6 +7,11 @@ const Storage = @import("Storage.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+pub const IteratorOpts = struct {
+    prefix: []const u8 = "",
+    sort: bool = false,
+};
+
 // A refcounted set of document ids. Structured this way so that it is a single
 // allocation. This is the "header" for the set which is immediately followed by
 // the name bytes. In the future, when we add an optimized version for small
@@ -14,7 +19,7 @@ const Allocator = std.mem.Allocator;
 // All of this works because the Set is immutable. Only the Builder can build a
 // set and that is only visible to the Builder.
 pub const Set = extern struct {
-    ref: u32,  // atomic
+    ref: u32, // atomic
     name_len: u16,
     kind: Kind,
     _pad: u8 = 0,
@@ -77,6 +82,19 @@ pub const Set = extern struct {
     pub fn name(self: *const Set) []const u8 {
         const ptr: [*]const u8 = @ptrCast(self);
         return ptr[@sizeOf(Set)..][0..self.name_len];
+    }
+
+    // name() is "facet\x00value". These split it.
+    pub fn facetName(self: *const Set) []const u8 {
+        const n = self.name();
+        const sep = std.mem.indexOfScalar(u8, n, 0) orelse return n;
+        return n[0..sep];
+    }
+
+    pub fn facetValue(self: *const Set) []const u8 {
+        const n = self.name();
+        const sep = std.mem.indexOfScalar(u8, n, 0) orelse return "";
+        return n[sep + 1 ..];
     }
 
     pub fn acquire(self: *Set) void {
@@ -264,6 +282,73 @@ pub const Lookup = struct {
         const bucket, const ctx = self.getBucket(name);
         return bucket.get(self.io, name, ctx);
     }
+
+    // A sorted (by name) snapshot of every set.
+    pub fn iterator(self: *Lookup, opts: IteratorOpts) !Iterator {
+        const io = self.io;
+        const allocator = self.allocator;
+
+        var list: std.ArrayList(*Set) = .empty;
+        errdefer {
+            for (list.items) |set| {
+                set.deinit(allocator);
+            }
+            list.deinit(allocator);
+        }
+
+        for (&self.buckets) |*bucket| {
+            bucket.mutex.lockSharedUncancelable(io);
+            defer bucket.mutex.unlockShared(io);
+
+            try list.ensureUnusedCapacity(allocator, bucket.map.count());
+            var it = bucket.map.keyIterator();
+            while (it.next()) |key_ptr| {
+                const set = key_ptr.*;
+                if (std.mem.startsWith(u8, set.name(), opts.prefix) == false) {
+                    continue;
+                }
+                set.acquire();
+                list.appendAssumeCapacity(set);
+            }
+        }
+
+        // toOwnedSlice can fail (it may need to alloc+copy to shrink). If it
+        // does, the list is left intact and the errdefer above releases the sets.
+        const sets = try list.toOwnedSlice(allocator);
+
+        if (opts.sort) {
+            std.mem.sortUnstable(*Set, sets, {}, struct {
+                fn lessThan(_: void, a: *Set, b: *Set) bool {
+                    return std.mem.lessThan(u8, a.name(), b.name());
+                }
+            }.lessThan);
+
+        }
+
+        return .{ .allocator = allocator, .sets = sets };
+    }
+
+    pub const Iterator = struct {
+        allocator: Allocator,
+        sets: []*Set,
+        i: usize = 0,
+
+        pub fn deinit(self: *Iterator) void {
+            for (self.sets) |set| {
+                set.deinit(self.allocator);
+            }
+            self.allocator.free(self.sets);
+        }
+
+        // The returned set is valid until deinit. To keep it longer, acquire it.
+        pub fn next(self: *Iterator) ?*Set {
+            if (self.i == self.sets.len) {
+                return null;
+            }
+            defer self.i += 1;
+            return self.sets[self.i];
+        }
+    };
 
     // Ensures that publishing each of these sets cannot fail. This works so
     // long as std.HashMap has a count-based capacity guarantee (which **is**

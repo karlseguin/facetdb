@@ -26,14 +26,14 @@ pub fn main(init: std.process.Init) !void {
     // };
     // try db.query(&q);
 
-    // {
-    //     var it = try db.getFacets();
-    //     defer it.deinit();
+    {
+        var it = try db.getFacets(.{});
+        defer it.deinit();
 
-    //     while (try it.next()) |facet| {
-    //         std.debug.print("{s}:{s}\n", .{ facet.name, facet.value });
-    //     }
-    // }
+        while (it.next()) |facet| {
+            std.debug.print("{s}:{s} => {d}\n", .{ facet.name, facet.value, facet.count });
+        }
+    }
 }
 
 const Facet = struct {
