@@ -10,15 +10,30 @@ pub fn main(init: std.process.Init) !void {
     });
     defer db.deinit();
 
-    const f1 = Facet{ .name = "category", .value = "tea/green" };
-    const facets = [_]fdb.Facet{f1.toC()};
-    try db.insertDocument(9001, .{
-        .len = @intCast(facets.len),
-        .ptr = facets[0..].ptr,
-    });
+    // const f1 = Facet{ .name = "category", .value = "tea/green" };
+    // const facets = [_]fdb.Facet{f1.toC()};
+    // try db.insertDocument(9001, .{
+    //     .len = @intCast(facets.len),
+    //     .ptr = facets[0..].ptr,
+    // });
 
-    try db.update();
-    try db.query(&.{"category:tea/green"});
+    // try db.update();
+    // var q = fdb.Query{
+    //     .clauses = &.{.{
+    //         .name = "category",
+    //         .values = &.{"tea/green"},
+    //     }},
+    // };
+    // try db.query(&q);
+
+    // {
+    //     var it = try db.getFacets();
+    //     defer it.deinit();
+
+    //     while (try it.next()) |facet| {
+    //         std.debug.print("{s}:{s}\n", .{ facet.name, facet.value });
+    //     }
+    // }
 }
 
 const Facet = struct {

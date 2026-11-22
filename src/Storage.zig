@@ -5,6 +5,8 @@ const c = @import("tidesdb_c");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+pub const CIterator = *c.tidesdb_iter_t;
+
 const meta_pending_key = "p";
 
 const Storage = @This();
@@ -37,6 +39,7 @@ pub fn init(io: Io, path: [:0]const u8) !Storage {
         try check(c.tidesdb_open(&config, &db));
         break :blk db.?;
     };
+    errdefer _ = c.tidesdb_close(db);
 
     const idx_cf = try getOrCreateColumnFamily(db, "idx");
     const doc_cf = try getOrCreateColumnFamily(db, "doc");
@@ -153,6 +156,10 @@ pub fn insertIndex(self: *const Storage, name: []const u8, data: []const u8) !vo
     return self.put(self.idx_cf, name, data);
 }
 
+pub fn getIndexes(self: *const Storage) !Iterator {
+    return self.iterator(self.idx_cf);
+}
+
 fn get(self: *const Storage, cf: *c.tidesdb_column_family_t, key: []const u8) !?Data {
     var txn_: ?*c.tidesdb_txn_t = null;
     try check(c.tidesdb_txn_begin(self.db, &txn_));
@@ -246,12 +253,12 @@ fn check(code: c_int) Error!void {
     };
 }
 
-const Iterator = struct {
+pub const Iterator = struct {
     txn: *c.tidesdb_txn_t,
     it: *c.tidesdb_iter_t,
     started: bool = false,
 
-    fn deinit(self: Iterator) void {
+    pub fn deinit(self: Iterator) void {
         c.tidesdb_iter_free(self.it);
         c.tidesdb_txn_free(self.txn);
     }
@@ -260,7 +267,7 @@ const Iterator = struct {
         return c.tidesdb_iter_valid(self.it) == 1;
     }
 
-    fn next(self: *Iterator) bool {
+    pub fn next(self: *Iterator) bool {
         if (self.started) {
             _ = c.tidesdb_iter_next(self.it);
         } else {
@@ -269,14 +276,14 @@ const Iterator = struct {
         return c.tidesdb_iter_valid(self.it) == 1;
     }
 
-    fn key(self: Iterator) ![]const u8 {
+    pub fn key(self: Iterator) ![]u8 {
         var l: usize = 0;
         var v: [*c]u8 = undefined;
         try check(c.tidesdb_iter_key(self.it, &v, &l));
         return v[0..l];
     }
 
-    pub fn value(self: Iterator) ![]const u8 {
+    pub fn value(self: Iterator) ![]u8 {
         var l: usize = 0;
         var v: [*c]u8 = undefined;
         try check(c.tidesdb_iter_value(self.it, &v, &l));
@@ -445,3 +452,7 @@ pub const FacetKeys = struct {
         }
     }
 };
+
+pub fn free(str: ?[*]u8) void {
+    c.tidesdb_free(str);
+}

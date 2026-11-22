@@ -91,6 +91,27 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 
+    const import_exe = b.addExecutable(.{
+        .name = "facetdb-import",
+        .use_llvm = false,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .root_source_file = b.path("src/cmd/import.zig"),
+            .imports = &.{
+                .{ .name = "facetdb", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(import_exe);
+
+    const import_step = b.step("import", "Import documents from stdin (see scripts/off/export.mjs)");
+    const import_cmd = b.addRunArtifact(import_exe);
+    import_cmd.stdio = .inherit;
+    import_step.dependOn(&import_cmd.step);
+    import_cmd.step.dependOn(b.getInstallStep());
+    import_cmd.addPassthruArgs();
+
     const tests = b.addTest(.{ .root_module = mod });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);

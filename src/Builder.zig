@@ -2,6 +2,7 @@ const std = @import("std");
 const fdb = @import("facetdb");
 
 const Index = @import("Index.zig");
+const Set = Index.Set;
 const Storage = @import("Storage.zig");
 
 const Io = std.Io;
@@ -87,42 +88,38 @@ pub fn update(self: *Builder) !void {
     var arena: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena.deinit();
 
-    {
-        var it = collector.indexes.iterator();
-        while (it.next()) |kv| {
-            const idx = kv.value_ptr.*.?;
-            if (idx.isEmpty()) {
-                try pendings.deleteIndex(kv.key_ptr.*);
-            } else {
-                idx.optimize();
-                defer _ = arena.reset(.retain_capacity);
-                const serialized = try idx.serialize(arena.allocator());
-                try pendings.saveIndex(kv.key_ptr.*, serialized);
-            }
+    const sets = try collector.sets(db.allocator);
+    defer db.allocator.free(sets);
+
+    for (sets) |set| {
+        if (set.isEmpty()) {
+            try pendings.deleteIndex(set.name());
+        } else {
+            set.optimize();
+            defer _ = arena.reset(.retain_capacity);
+            const serialized = try set.serialize(arena.allocator());
+            try pendings.saveIndex(set.name(), serialized);
         }
     }
+
+    // After this, publishing is infallible.
+    try db.indexes.reserve(sets);
+
     try pendings.finish();
     try pendings.commit();
 
-    // commit before updating the cache, so that any in-flight cache loads
-    // see the latest version
-
-    {
-        var it = collector.indexes.iterator();
-        while (it.next()) |kv| {
-            if (db.indexes.update(kv.key_ptr.*, kv.value_ptr.*.?)) {
-                kv.value_ptr.* = null;
-            }
-        }
+    for (sets) |set| {
+        db.indexes.publish(set);
     }
+    // ownership of every set was handed to db.indexes
+    collector.indexes.clearRetainingCapacity();
 }
 
 const Collector = struct {
     db: *fdb.Database,
     allocator: Allocator,
-    // only null in the last phase, to prevent freeing one that update hands
-    // to the db's index cache
-    indexes: std.StringHashMapUnmanaged(?Index),
+    // The sets are private to the builder (ref == 1) until published.
+    indexes: Set.Map,
 
     fn init(db: *fdb.Database) Collector {
         return .{
@@ -134,43 +131,54 @@ const Collector = struct {
 
     fn deinit(self: *Collector) void {
         const allocator = self.allocator;
-        var it = self.indexes.iterator();
-        while (it.next()) |kv| {
-            allocator.free(kv.key_ptr.*);
-            if (kv.value_ptr.*) |idx| {
-                // it would be null if we would have handed it to the db.indexes
-                // when we updated the cache
-                idx.deinit();
-            }
+        var it = self.indexes.keyIterator();
+        while (it.next()) |set| {
+            set.*.deinit(allocator);
         }
         self.indexes.deinit(allocator);
     }
 
+    fn sets(self: *const Collector, allocator: Allocator) ![]*Set {
+        const result = try allocator.alloc(*Set, self.indexes.count());
+        var it = self.indexes.keyIterator();
+        var i: usize = 0;
+        while (it.next()) |set| : (i += 1) {
+            result[i] = set.*;
+        }
+        return result;
+    }
+
     fn removeFromFacet(self: *Collector, id: u32, key: []const u8) !void {
-        const idx = try self.loadIndex(key);
-        Index.c.roaring_bitmap_remove(idx.handle, id);
+        const set = try self.loadIndex(key);
+        switch (set.kind) {
+            .roaring => Index.c.roaring_bitmap_remove(set.data.roaring, id),
+        }
     }
 
     fn addToFacet(self: *Collector, id: u32, key: []const u8) !void {
-        const idx = try self.loadIndex(key);
-        Index.c.roaring_bitmap_add(idx.handle, id);
+        const set = try self.loadIndex(key);
+        switch (set.kind) {
+            .roaring => Index.c.roaring_bitmap_add(set.data.roaring, id),
+        }
     }
 
-    fn loadIndex(self: *Collector, key: []const u8) !Index {
-        const gop = try self.indexes.getOrPut(self.allocator, key);
+    fn loadIndex(self: *Collector, key: []const u8) !*Set {
+        const allocator = self.allocator;
+        const gop = try self.indexes.getOrPutAdapted(allocator, key, Set.NameContext.init(key));
         if (gop.found_existing) {
-            // We've already loaded the index upgrade run
-            // this is only nulled in the last phase, at which point loadIndex
-            // isn't called. So this is always safe to unwrap
-            return gop.value_ptr.*.?;
+            // We've already loaded the index during this upgrade run
+            return gop.key_ptr.*;
         }
-        errdefer _ = self.indexes.remove(key);
+        // key_ptr is undefined, so don't use remove(key), which would compare against it
+        errdefer self.indexes.removeByPtr(gop.key_ptr);
 
-        const index = (try self.db.indexes.load(key)) orelse Index.init();
-        errdefer index.deinit();
+        const set = blk: {
+            const stored = (try self.db.storage.getIndex(key)) orelse break :blk try Set.init(allocator, key);
+            defer stored.deinit();
+            break :blk try Set.deserialize(allocator, key, stored.data);
+        };
 
-        gop.key_ptr.* = try self.allocator.dupe(u8, key);
-        gop.value_ptr.* = index;
-        return index;
+        gop.key_ptr.* = set;
+        return set;
     }
 };

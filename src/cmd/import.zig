@@ -1,0 +1,78 @@
+// Reads documents from stdin and inserts them into a facetdb database.
+//
+//   <id>\t<name>:<value>\t<name>:<value>...\n
+//
+//   node scripts/off/export.mjs ../tags/off.sqlite | zig build import -Doptimize=ReleaseFast -- off-db [batch]
+//
+// db.update() is called every `batch` documents (default 50000) and once at
+// the end, so the pending column family and the update txn stay bounded.
+const std = @import("std");
+const fdb = @import("facetdb");
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len < 2) {
+        std.debug.print("usage: import <db_path> [batch]\n", .{});
+        std.process.exit(1);
+    }
+    const batch: usize = if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 50_000;
+
+    var db = try fdb.Database.init(io, gpa, .{ .db_path = args[1] });
+    defer db.deinit();
+
+    var buf: [64 * 1024]u8 = undefined;
+    var stdin = std.Io.File.stdin().readerStreaming(io, &buf);
+    const reader = &stdin.interface;
+
+    var facets: std.ArrayList(fdb.Facet) = .empty;
+    defer facets.deinit(gpa);
+
+    const started = std.Io.Clock.awake.now(io);
+    var count: usize = 0;
+    var line_no: usize = 0;
+
+    while (try reader.takeDelimiter('\n')) |line| {
+        line_no += 1;
+        if (line.len == 0) continue;
+
+        var it = std.mem.splitScalar(u8, line, '\t');
+        const id = std.fmt.parseInt(u32, it.first(), 10) catch {
+            std.debug.print("line {d}: invalid id\n", .{line_no});
+            return error.InvalidInput;
+        };
+
+        // facets point into `line`, insertDocument copies them before the
+        // next takeDelimiter invalidates the buffer
+        facets.clearRetainingCapacity();
+        while (it.next()) |tag| {
+            const sep = std.mem.indexOfScalar(u8, tag, ':') orelse {
+                std.debug.print("line {d}: tag without ':' {s}\n", .{ line_no, tag });
+                continue;
+            };
+            const name = tag[0..sep];
+            const value = tag[sep + 1 ..];
+            try facets.append(gpa, .{
+                .name = .{ .len = @intCast(name.len), .ptr = name.ptr },
+                .value = .{ .len = @intCast(value.len), .ptr = value.ptr },
+            });
+        }
+
+        try db.insertDocument(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
+        count += 1;
+
+        if (count % batch == 0) {
+            try db.update();
+            std.debug.print("\r{d} documents  {d}s   ", .{ count, elapsed(io, started) });
+        }
+    }
+
+    try db.update();
+    std.debug.print("\rimported {d} documents in {d}s\n", .{ count, elapsed(io, started) });
+}
+
+fn elapsed(io: std.Io, started: std.Io.Timestamp) i64 {
+    return @intCast(@divTrunc(started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_s));
+}

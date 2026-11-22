@@ -30,11 +30,13 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
         .builder = undefined,
         .indexes = undefined,
     };
-    self.indexes = .init(self);
+    self.indexes = try .init(self);
     errdefer self.indexes.deinit();
 
     self.builder = .init(self);
     errdefer self.builder.deinit();
+
+    try self.indexes.loadAll();
 
     return self;
 }
@@ -48,34 +50,66 @@ pub fn deinit(self: *Database) void {
     allocator.destroy(self);
 }
 
-pub fn query(self: *Database, facet_names: []const []const u8) !void {
-    // WIP
-    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
-    defer arena_state.deinit();
+// pub fn getFacets(self: *Database) !FacetIterator {
+//     return .{
+//         .it = try self.storage.getIndexes(),
+//     };
+// }
 
-    const arena = arena_state.allocator();
+// pub fn query(self: *Database, q: *fdb.Query) !void {
+//     // WIP
+//     var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+//     defer arena_state.deinit();
 
-    var len: usize = 0;
-    const arcs = try arena.alloc(*Index.Arc, facet_names.len);
+//     const arena = arena_state.allocator();
 
-    defer for (arcs[0..len]) |arc| {
-        self.indexes.release(arc);
-    };
+//     var max_index_count: usize = 0;
+//     for (q.clauses) |c| {
+//         max_index_count += c.values.len;
+//     }
 
-    for (facet_names) |name| {
-        arcs[len] = (try self.indexes.get(name)) orelse continue;
-        len += 1;
-    }
+//     var len: usize = 0;
+//     const all_arcs = try arena.alloc(*Index.Arc, max_index_count);
 
-    if (len == 0) {
-        return;
-    }
-    var result = arcs[0].index;
-    for (arcs[1..len]) |arc| {
-        result = try result.intersect(arc.index);
-    }
-    std.debug.print("{f}", .{result});
-}
+//     defer for (all_arcs[0..len]) |arc| {
+//         self.indexes.release(arc);
+//     };
+
+//     var scratch: std.ArrayList(u8) = try .initCapacity(arena, 128);
+//     for (q.clauses) |c| {
+//         defer scratch.clearRetainingCapacity();
+//         const name_len = c.name.len + 1; // for the 0 separator
+//         try scratch.appendSlice(arena, c.name);
+//         try scratch.append(arena, 0);
+//         for (c.values) |facet_value| {
+//             defer scratch.shrinkRetainingCapacity(name_len);
+//             try scratch.appendSlice(arena, facet_value);
+//             all_arcs[len] = (try self.indexes.get(scratch.items)) orelse {
+//                 continue;
+//             };
+//             len += 1;
+//         }
+//     }
+
+//     if (len == 0) {
+//         q.diag.ok = false;
+//         return;
+//     }
+//     const arcs = all_arcs[0..len];
+
+//     std.mem.sortUnstable(*Index.Arc, arcs, {}, struct {
+//         fn lessThan(_: void, lhs: *Index.Arc, rhs: *Index.Arc) bool {
+//             return lhs.index.count() < rhs.index.count();
+//         }
+//     }.lessThan);
+
+//     // TODO this leaks indexes
+//     var result = arcs[0].index;
+//     for (arcs[1..]) |arc| {
+//         result = try result.intersect(arc.index);
+//     }
+//     std.debug.print("{f}", .{result});
+// }
 
 pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
     // TODO: facet name.len + value.len < std.math.maxInt(u16) - 1
@@ -86,10 +120,6 @@ pub fn deleteDocument(self: *Database, id: u32) !void {
     try self.storage.queueDelete(id);
 }
 
-pub fn getIndex(self: *Database, key: []const u8) !?Index {
-    return self.indexes.getOrLoad(key);
-}
-
 pub fn update(self: *Database) !void {
     return self.builder.update();
 }
@@ -98,3 +128,28 @@ const Pending = extern struct {
     id: u32,
     facets: fdb.Facets,
 };
+
+// pub const FacetIterator = struct {
+//     it: Storage.Iterator,
+//     key: ?[*]u8 = null,
+
+//     pub fn deinit(self: *FacetIterator) void {
+//         Storage.free(self.key);
+//         self.it.deinit();
+//     }
+
+//     pub fn next(self: *FacetIterator) !?struct { name: []const u8, value: []const u8 } {
+//         var it = &self.it;
+//         if (it.next() == false) {
+//             return null;
+//         }
+//         Storage.free(self.key);
+//         self.key = null;
+
+//         const key = try it.key();
+
+//         self.key = key.ptr;
+//         const i = std.mem.indexOfScalar(u8, key, 0) orelse return error.InvalidFacet;
+//         return .{ .name = key[0..i], .value = key[i + 1 ..] };
+//     }
+// };
