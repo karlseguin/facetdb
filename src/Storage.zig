@@ -414,20 +414,92 @@ pub const FacetKeys = struct {
         return self.buf[start..self.pos];
     }
 
-    pub fn contains(self: *FacetKeys, needle: []const u8) bool {
-        // todo: if facets were sorted, this would be faster
-        // or..indexOf ?
-        const restore = self.pos;
-        defer self.pos = restore;
-        self.pos = 0;
+    // Fills `out` with FacetKeys expanded to their full hierachy. name:a/b/c
+    // gives name:a, name:a/b and name:a/b/c. Empty segments are skipped, so
+    // name:/a//b/ gives name:a and name:a/b.
+    pub fn expand(self: FacetKeys, allocator: Allocator, out: *Expanded, sep: u8) !void {
+        out.keys.clearRetainingCapacity();
+        out.scratch.clearRetainingCapacity();
 
-        while (true) {
-            const value = (self.next() catch return false) orelse return false;
-            if (std.mem.eql(u8, needle, value)) {
-                return true;
+        // Keys with empty segments are rebuilt in scratch. They're never longer
+        // than the raw key.
+        try out.scratch.ensureTotalCapacity(allocator, self.buf.len);
+
+        var it: FacetKeys = .{ .buf = self.buf };
+        while (try it.next()) |key| {
+            // our name:value separator is 0, we use ':' in documentation because
+            // it's easier.
+            const name_end = std.mem.indexOfScalar(u8, key, 0) orelse return error.InvalidData;
+            const value = key[name_end + 1 ..];
+
+            var segments = std.mem.tokenizeScalar(u8, value, sep);
+            if (hasEmptySegment(value, sep) == false) {
+                // every key is a prefix of the raw key
+                while (segments.next()) |segment| {
+                    const end = @intFromPtr(segment.ptr) - @intFromPtr(key.ptr) + segment.len;
+                    try out.keys.append(allocator, key[0..end]);
+                }
+                continue;
+            }
+
+            const scratch = &out.scratch;
+            const start = scratch.items.len;
+            scratch.appendSliceAssumeCapacity(key[0 .. name_end + 1]);
+            var first = true;
+            while (segments.next()) |segment| {
+                if (first == false) {
+                    scratch.appendAssumeCapacity(sep);
+                }
+                first = false;
+                scratch.appendSliceAssumeCapacity(segment);
+                try out.keys.append(allocator, scratch.items[start..]);
             }
         }
+
+        const keys = out.keys.items;
+        if (keys.len == 0) {
+            return;
+        }
+
+        // sorted keys makes diffing easier
+        std.mem.sortUnstable([]const u8, keys, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lessThan);
+
+        // remove duplicates
+        var len: usize = 1;
+        for (keys[1..]) |key| {
+            if (std.mem.eql(u8, key, keys[len - 1]) == false) {
+                keys[len] = key;
+                len += 1;
+            }
+        }
+        out.keys.shrinkRetainingCapacity(len);
     }
+
+    fn hasEmptySegment(value: []const u8, sep: u8) bool {
+        if (value.len == 0) {
+            return true;
+        }
+        if (value[0] == sep or value[value.len - 1] == sep) {
+            return true;
+        }
+        return std.mem.indexOf(u8, value, &.{ sep, sep }) != null;
+    }
+
+    // The keys are slices into the FacetKeys' buf and scratch. Reuse it
+    // across calls to expand.
+    pub const Expanded = struct {
+        keys: std.ArrayList([]const u8) = .empty,
+        scratch: std.ArrayList(u8) = .empty,
+
+        pub fn deinit(self: *Expanded, allocator: Allocator) void {
+            self.keys.deinit(allocator);
+            self.scratch.deinit(allocator);
+        }
+    };
 };
 
 pub fn free(str: ?[*]u8) void {

@@ -33,6 +33,15 @@ pub fn update(self: *Builder) !void {
     var collector = Collector.init(db);
     defer collector.deinit();
 
+    const allocator = db.allocator;
+    const sep = db.hierarchy_sep;
+
+    var old_keys: Storage.FacetKeys.Expanded = .{};
+    defer old_keys.deinit(allocator);
+
+    var new_keys: Storage.FacetKeys.Expanded = .{};
+    defer new_keys.deinit(allocator);
+
     var pendings = try db.storage.getPendingDocuments();
     defer pendings.deinit();
     errdefer pendings.rollback();
@@ -44,18 +53,20 @@ pub fn update(self: *Builder) !void {
                 const document_id = change.id;
                 try pendings.deleteDocument(document_id);
 
-                var old_facets = change.old_facets orelse continue;
-                while (try old_facets.next()) |facet| {
-                    try collector.removeFromFacet(document_id, facet);
+                const old_facets = change.old_facets orelse continue;
+                try old_facets.expand(allocator, &old_keys, sep);
+                for (old_keys.keys.items) |key| {
+                    try collector.removeFromFacet(document_id, key);
                 }
             },
             .insert => |change| {
                 defer change.deinit();
                 const document_id = change.id;
                 try pendings.saveDocument(document_id, change.new_facets);
-                var new_facets = change.new_facets;
-                while (try new_facets.next()) |facet| {
-                    try collector.addToFacet(document_id, facet);
+
+                try change.new_facets.expand(allocator, &new_keys, sep);
+                for (new_keys.keys.items) |key| {
+                    try collector.addToFacet(document_id, key);
                 }
             },
             .update => |change| {
@@ -66,18 +77,35 @@ pub fn update(self: *Builder) !void {
                 }
 
                 const document_id = change.id;
+                try change.old_facets.expand(allocator, &old_keys, sep);
+                try change.new_facets.expand(allocator, &new_keys, sep);
 
-                var old_facets = change.old_facets;
-                var new_facets = change.new_facets;
-                while (try old_facets.next()) |k| {
-                    if (new_facets.contains(k) == false) {
-                        try collector.removeFromFacet(document_id, k);
+                // both are sorted and deduped
+                const old = old_keys.keys.items;
+                const new = new_keys.keys.items;
+                var i: usize = 0;
+                var j: usize = 0;
+                while (i < old.len and j < new.len) {
+                    switch (std.mem.order(u8, old[i], new[j])) {
+                        .eq => {
+                            i += 1;
+                            j += 1;
+                        },
+                        .lt => {
+                            try collector.removeFromFacet(document_id, old[i]);
+                            i += 1;
+                        },
+                        .gt => {
+                            try collector.addToFacet(document_id, new[j]);
+                            j += 1;
+                        },
                     }
                 }
-                while (try new_facets.next()) |k| {
-                    if (old_facets.contains(k) == false) {
-                        try collector.addToFacet(document_id, k);
-                    }
+                for (old[i..]) |key| {
+                    try collector.removeFromFacet(document_id, key);
+                }
+                for (new[j..]) |key| {
+                    try collector.addToFacet(document_id, key);
                 }
                 try pendings.saveDocument(document_id, change.new_facets);
             },
@@ -91,15 +119,17 @@ pub fn update(self: *Builder) !void {
         set.optimize();
     }
 
+    db.indexes.structure_mutex.lockUncancelable(db.io);
+    defer db.indexes.structure_mutex.unlock(db.io);
+
     // After this, publishing is infallible.
-    try db.indexes.reserve(sets);
+    var plan = try db.indexes.prepare(sets);
+    defer plan.deinit(allocator);
 
     try pendings.finish();
     try pendings.commit();
 
-    for (sets) |set| {
-        db.indexes.publish(set);
-    }
+    db.indexes.publish(&plan);
     // ownership of every set was handed to db.indexes
     collector.indexes.clearRetainingCapacity();
 }

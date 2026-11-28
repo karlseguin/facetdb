@@ -205,11 +205,164 @@ pub const Set = extern struct {
     pub const Map = std.HashMapUnmanaged(*Set, void, Context, std.hash_map.default_max_load_percentage);
 };
 
+// A refcounted, immutable, sorted list of a node's child set names.
+pub const Children = struct {
+    ref: u32, // atomic
+    bytes: []u8,
+    names: [][]const u8, // slices into bytes
+
+    // names must be sorted. They're copied.
+    fn init(allocator: Allocator, names: []const []const u8) !*Children {
+        var total: usize = 0;
+        for (names) |n| {
+            total += n.len;
+        }
+
+        const self = try allocator.create(Children);
+        errdefer allocator.destroy(self);
+
+        const bytes = try allocator.alloc(u8, total);
+        errdefer allocator.free(bytes);
+
+        const list = try allocator.alloc([]const u8, names.len);
+
+        var pos: usize = 0;
+        for (names, list) |n, *l| {
+            @memcpy(bytes[pos..][0..n.len], n);
+            l.* = bytes[pos..][0..n.len];
+            pos += n.len;
+        }
+
+        self.* = .{ .ref = 1, .names = list, .bytes = bytes };
+        return self;
+    }
+
+    // Takes ownership of bytes on success. ends[i] is where name i ends. The
+    // names don't have to be sorted.
+    fn initOwned(allocator: Allocator, bytes: []u8, ends: []const usize) !*Children {
+        const self = try allocator.create(Children);
+        errdefer allocator.destroy(self);
+
+        const names = try allocator.alloc([]const u8, ends.len);
+
+        var start: usize = 0;
+        for (ends, names) |end, *n| {
+            n.* = bytes[start..end];
+            start = end;
+        }
+
+        std.mem.sortUnstable([]const u8, names, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lessThan);
+
+        self.* = .{ .ref = 1, .names = names, .bytes = bytes };
+        return self;
+    }
+
+    pub fn deinit(self: *Children, allocator: Allocator) void {
+        if (@atomicRmw(u32, &self.ref, .Sub, 1, .acq_rel) != 1) {
+            return;
+        }
+        allocator.free(self.names);
+        allocator.free(self.bytes);
+        allocator.destroy(self);
+    }
+
+    pub fn acquire(self: *Children) void {
+        _ = @atomicRmw(u32, &self.ref, .Add, 1, .monotonic);
+    }
+
+    // old with the changes applied. The changes must be sorted by name.
+    fn merge(allocator: Allocator, old: *const Children, changes: []const Plan.Structural) !*Children {
+        var names: std.ArrayList([]const u8) = try .initCapacity(allocator, old.names.len + changes.len);
+        defer names.deinit(allocator);
+
+        var i: usize = 0;
+        for (changes) |change| {
+            const n = change.set.name();
+            while (i < old.names.len and std.mem.lessThan(u8, old.names[i], n)) : (i += 1) {
+                names.appendAssumeCapacity(old.names[i]);
+            }
+            if (i < old.names.len and std.mem.eql(u8, old.names[i], n)) {
+                i += 1;
+            }
+            if (change.added) {
+                names.appendAssumeCapacity(n);
+            }
+        }
+        names.appendSliceAssumeCapacity(old.names[i..]);
+        return init(allocator, names.items);
+    }
+};
+
+// What an update changes, prepared before the Builder commits so that
+// publishing can't fail.
+pub const Plan = struct {
+    sets: []const *Set,
+
+    // sets that are added or removed, sorted by (parent, name)
+    structural: []Structural,
+
+    // structural, grouped by parent
+    groups: []Group,
+
+    const Structural = struct {
+        parent: []const u8,
+        set: *Set,
+        added: bool,
+    };
+
+    const Group = struct {
+        parent: []const u8,
+        changes: []const Structural,
+        // The parent's new list, if it was cached when we prepared.
+        list: ?*Children,
+    };
+
+    pub fn deinit(self: *Plan, allocator: Allocator) void {
+        for (self.groups) |g| {
+            if (g.list) |l| {
+                l.deinit(allocator);
+            }
+        }
+        allocator.free(self.groups);
+        allocator.free(self.structural);
+    }
+};
+
+fn isOneOf(needle: []const u8, haystack: []const []const u8) bool {
+    for (haystack) |h| {
+        if (std.mem.eql(u8, needle, h)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// name:a/b => name:a, name:a => name
+fn parentKey(key: []const u8, sep: u8) []const u8 {
+    const name_end = std.mem.indexOfScalar(u8, key, 0) orelse return key;
+    const pos = std.mem.lastIndexOfScalar(u8, key[name_end + 1 ..], sep) orelse return key[0..name_end];
+    return key[0 .. name_end + 1 + pos];
+}
+
 pub const Lookup = struct {
     io: Io,
     storage: *Storage,
     allocator: Allocator,
     buckets: [bucket_count]Bucket,
+    hierarchy_sep: u8,
+
+    // Lazily populated parent key => children.
+    children_mutex: Io.Mutex,
+    children: std.StringHashMapUnmanaged(*Children),
+
+    // Held by the Builder from prepare through publish, and by a getChildren
+    // miss while it scans. The Builder can't publish while a miss scans and a
+    // miss can't cache a list the Builder didn't prepare for.
+    structure_mutex: Io.Mutex,
 
     // must be a power of 2
     const bucket_count: usize = 8;
@@ -230,6 +383,10 @@ pub const Lookup = struct {
             .storage = &db.storage,
             .allocator = db.allocator,
             .buckets = buckets,
+            .hierarchy_sep = db.hierarchy_sep,
+            .children_mutex = .init,
+            .children = .empty,
+            .structure_mutex = .init,
         };
     }
 
@@ -239,12 +396,22 @@ pub const Lookup = struct {
         for (&self.buckets) |*b| {
             b.deinit(allocator);
         }
+
+        var it = self.children.iterator();
+        while (it.next()) |kv| {
+            allocator.free(kv.key_ptr.*);
+            kv.value_ptr.*.deinit(allocator);
+        }
+        self.children.deinit(allocator);
     }
 
     // Called once, at startup, before any other thread has access. The sets
     // aren't persisted; they're rebuilt from every document's facet keys.
     pub fn loadAll(self: *Lookup) !void {
         const allocator = self.allocator;
+
+        var expanded: Storage.FacetKeys.Expanded = .{};
+        defer expanded.deinit(allocator);
 
         var it = try self.storage.getDocuments();
         defer it.deinit();
@@ -260,8 +427,9 @@ pub const Lookup = struct {
             const value = try it.value();
             defer Storage.freeValue(value);
 
-            var facets: Storage.FacetKeys = .{ .buf = value };
-            while (try facets.next()) |facet_key| {
+            const facets: Storage.FacetKeys = .{ .buf = value };
+            try facets.expand(allocator, &expanded, self.hierarchy_sep);
+            for (expanded.keys.items) |facet_key| {
                 const bucket, const ctx = self.getBucket(facet_key);
                 const gop = try bucket.map.getOrPutAdapted(allocator, facet_key, ctx);
                 if (gop.found_existing == false) {
@@ -283,83 +451,265 @@ pub const Lookup = struct {
         }
     }
 
+    // Called once, at startup, after loadAll. Caches the children of every
+    // node (that has children) of these facets, in a single pass over the sets.
+    pub fn preload(self: *Lookup, facets: []const []const u8) !void {
+        if (facets.len == 0) {
+            return;
+        }
+        const allocator = self.allocator;
+
+        const Pending = struct {
+            bytes: std.ArrayList(u8) = .empty,
+            ends: std.ArrayList(usize) = .empty,
+        };
+
+        // keys are slices of set names, which can't change during startup
+        var pending: std.StringHashMapUnmanaged(Pending) = .empty;
+        defer {
+            var it = pending.valueIterator();
+            while (it.next()) |p| {
+                p.bytes.deinit(allocator);
+                p.ends.deinit(allocator);
+            }
+            pending.deinit(allocator);
+        }
+
+        for (&self.buckets) |*bucket| {
+            var it = bucket.map.keyIterator();
+            while (it.next()) |key_ptr| {
+                const n = key_ptr.*.name();
+                const name_end = std.mem.indexOfScalar(u8, n, 0) orelse continue;
+                if (isOneOf(n[0..name_end], facets) == false) {
+                    continue;
+                }
+
+                const gop = try pending.getOrPut(allocator, parentKey(n, self.hierarchy_sep));
+                if (gop.found_existing == false) {
+                    gop.value_ptr.* = .{};
+                }
+                const p = gop.value_ptr;
+                try p.bytes.appendSlice(allocator, n);
+                try p.ends.append(allocator, p.bytes.items.len);
+            }
+        }
+
+        try self.children.ensureUnusedCapacity(allocator, pending.count());
+
+        var it = pending.iterator();
+        while (it.next()) |kv| {
+            const p = kv.value_ptr;
+
+            const bytes = try p.bytes.toOwnedSlice(allocator);
+            errdefer allocator.free(bytes);
+
+            const list = try Children.initOwned(allocator, bytes, p.ends.items);
+            errdefer list.deinit(allocator);
+
+            const key = try allocator.dupe(u8, kv.key_ptr.*);
+            self.children.putAssumeCapacity(key, list);
+        }
+    }
+
     // The caller must release the returned set.
     pub fn get(self: *Lookup, name: []const u8) ?*Set {
         const bucket, const ctx = self.getBucket(name);
         return bucket.get(self.io, name, ctx);
     }
 
-    // A sorted (by name) snapshot of every set.
-    pub fn iterator(self: *Lookup, opts: IteratorOpts) !Iterator {
+    // The caller must release the returned list.
+    pub fn getChildren(self: *Lookup, parent: []const u8) !*Children {
         const io = self.io;
         const allocator = self.allocator;
 
-        var list: std.ArrayList(*Set) = .empty;
-        errdefer {
-            for (list.items) |set| {
-                set.deinit(allocator);
-            }
-            list.deinit(allocator);
+        if (self.cachedChildren(parent)) |list| {
+            return list;
         }
+
+        self.structure_mutex.lockUncancelable(io);
+        defer self.structure_mutex.unlock(io);
+
+        // a miss on the same parent might have cached it while we waited
+        if (self.cachedChildren(parent)) |list| {
+            return list;
+        }
+
+        const list = try self.scanChildren(parent);
+        errdefer list.deinit(allocator);
+
+        const key = try allocator.dupe(u8, parent);
+        errdefer allocator.free(key);
+
+        {
+            self.children_mutex.lockUncancelable(io);
+            defer self.children_mutex.unlock(io);
+            try self.children.put(allocator, key, list);
+        }
+        list.acquire();
+        return list;
+    }
+
+    fn cachedChildren(self: *Lookup, parent: []const u8) ?*Children {
+        const io = self.io;
+        self.children_mutex.lockUncancelable(io);
+        defer self.children_mutex.unlock(io);
+        const list = self.children.get(parent) orelse return null;
+        list.acquire();
+        return list;
+    }
+
+    fn scanChildren(self: *Lookup, parent: []const u8) !*Children {
+        const io = self.io;
+        const allocator = self.allocator;
+
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+
+        var ends: std.ArrayList(usize) = .empty;
+        defer ends.deinit(allocator);
 
         for (&self.buckets) |*bucket| {
             bucket.mutex.lockSharedUncancelable(io);
             defer bucket.mutex.unlockShared(io);
 
-            try list.ensureUnusedCapacity(allocator, bucket.map.count());
             var it = bucket.map.keyIterator();
             while (it.next()) |key_ptr| {
-                const set = key_ptr.*;
-                if (std.mem.startsWith(u8, set.name(), opts.prefix) == false) {
-                    continue;
+                // Copied under the bucket's lock: an update can replace (and
+                // free) the set once we release it.
+                const n = key_ptr.*.name();
+                if (std.mem.eql(u8, parentKey(n, self.hierarchy_sep), parent)) {
+                    try bytes.appendSlice(allocator, n);
+                    try ends.append(allocator, bytes.items.len);
                 }
-                set.acquire();
-                list.appendAssumeCapacity(set);
             }
         }
 
-        // toOwnedSlice can fail (it may need to alloc+copy to shrink). If it
-        // does, the list is left intact and the errdefer above releases the sets.
-        const sets = try list.toOwnedSlice(allocator);
-
-        if (opts.sort) {
-            std.mem.sortUnstable(*Set, sets, {}, struct {
-                fn lessThan(_: void, a: *Set, b: *Set) bool {
-                    return std.mem.lessThan(u8, a.name(), b.name());
-                }
-            }.lessThan);
-
-        }
-
-        return .{ .allocator = allocator, .sets = sets };
+        const owned = try bytes.toOwnedSlice(allocator);
+        errdefer allocator.free(owned);
+        return Children.initOwned(allocator, owned, ends.items);
     }
 
-    pub const Iterator = struct {
-        allocator: Allocator,
-        sets: []*Set,
-        i: usize = 0,
+    // Everything that can fail about publishing these sets. Called by the
+    // Builder before it commits. structure_mutex must be held from here
+    // through publish.
+    pub fn prepare(self: *Lookup, sets: []const *Set) !Plan {
+        const allocator = self.allocator;
 
-        pub fn deinit(self: *Iterator) void {
-            for (self.sets) |set| {
-                set.deinit(self.allocator);
+        try self.reserve(sets);
+
+        const structural = blk: {
+            var list: std.ArrayList(Plan.Structural) = .empty;
+            errdefer list.deinit(allocator);
+            for (sets) |set| {
+                if (self.isStructural(set) == false) {
+                    continue;
+                }
+                try list.append(allocator, .{
+                    .set = set,
+                    .added = set.isEmpty() == false,
+                    .parent = parentKey(set.name(), self.hierarchy_sep),
+                });
             }
-            self.allocator.free(self.sets);
+            break :blk try list.toOwnedSlice(allocator);
+        };
+        errdefer allocator.free(structural);
+
+        std.mem.sortUnstable(Plan.Structural, structural, {}, struct {
+            fn lessThan(_: void, a: Plan.Structural, b: Plan.Structural) bool {
+                return switch (std.mem.order(u8, a.parent, b.parent)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => std.mem.lessThan(u8, a.set.name(), b.set.name()),
+                };
+            }
+        }.lessThan);
+
+        var groups: std.ArrayList(Plan.Group) = .empty;
+        errdefer {
+            for (groups.items) |g| {
+                if (g.list) |l| {
+                    l.deinit(allocator);
+                }
+            }
+            groups.deinit(allocator);
         }
 
-        // The returned set is valid until deinit. To keep it longer, acquire it.
-        pub fn next(self: *Iterator) ?*Set {
-            if (self.i == self.sets.len) {
-                return null;
+        var start: usize = 0;
+        while (start < structural.len) {
+            const parent = structural[start].parent;
+            var end = start + 1;
+            while (end < structural.len and std.mem.eql(u8, structural[end].parent, parent)) {
+                end += 1;
             }
-            defer self.i += 1;
-            return self.sets[self.i];
+            const changes = structural[start..end];
+            start = end;
+
+            // No lock: with structure_mutex held, only hits (which read) can
+            // touch the cache, and only publish can replace o.
+            try groups.ensureUnusedCapacity(allocator, 1);
+            const list = if (self.children.get(parent)) |o| try Children.merge(allocator, o, changes) else null;
+            groups.appendAssumeCapacity(.{ .parent = parent, .changes = changes, .list = list });
         }
-    };
+
+        return .{
+            .sets = sets,
+            .structural = structural,
+            .groups = try groups.toOwnedSlice(allocator),
+        };
+    }
+
+    // Takes ownership of every set in the plan. Can't fail.
+    pub fn publish(self: *Lookup, plan: *Plan) void {
+        const io = self.io;
+        const allocator = self.allocator;
+
+        // Updates to existing sets don't change any list.
+        for (plan.sets) |set| {
+            if (self.isStructural(set) == false) {
+                self.publishSet(set);
+            }
+        }
+
+        if (plan.structural.len == 0) {
+            return;
+        }
+
+        // Before publishing the structural sets: a removed set is freed, and
+        // g.parent is a slice of its name.
+        {
+            self.children_mutex.lockUncancelable(io);
+            defer self.children_mutex.unlock(io);
+            for (plan.groups) |*g| {
+                // structure_mutex: what was cached in prepare still is, and
+                // nothing else has been
+                const list = g.list orelse {
+                    std.debug.assert(self.children.contains(g.parent) == false);
+                    continue;
+                };
+                const entry = self.children.getPtr(g.parent).?;
+                entry.*.deinit(allocator);
+                entry.* = list;
+                g.list = null;
+            }
+        }
+
+        for (plan.structural) |s| {
+            self.publishSet(s.set);
+        }
+    }
+
+    // Added (new and not empty) or removed (exists and now empty). Lock-free
+    // read, see reserve.
+    fn isStructural(self: *Lookup, set: *Set) bool {
+        const n = set.name();
+        const bucket, const ctx = self.getBucket(n);
+        return bucket.map.containsAdapted(n, ctx) == set.isEmpty();
+    }
 
     // Ensures that publishing each of these sets cannot fail. This works so
     // long as std.HashMap has a count-based capacity guarantee (which **is**
     // the documented contract).
-    pub fn reserve(self: *Lookup, sets: []const *Set) !void {
+    fn reserve(self: *Lookup, sets: []const *Set) !void {
         const io = self.io;
         var missing: [bucket_count]u32 = @splat(0);
 
@@ -391,7 +741,7 @@ pub const Lookup = struct {
 
     // Takes ownership of set. An empty set removes the entry. Every set must have
     // been passed to reserve first.
-    pub fn publish(self: *Lookup, set: *Set) void {
+    fn publishSet(self: *Lookup, set: *Set) void {
         const io = self.io;
         const allocator = self.allocator;
 

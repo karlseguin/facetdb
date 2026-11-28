@@ -7,6 +7,7 @@ pub fn main(init: std.process.Init) !void {
 
     var db = try fdb.Database.init(io, gpa, .{
         .db_path = "test-db",
+        .hierarchy_sep = '/',
     });
     defer db.deinit();
 
@@ -26,10 +27,18 @@ pub fn main(init: std.process.Init) !void {
     // };
     // try db.query(&q);
 
-    {
-        var it = try db.getFacets(.{});
-        defer it.deinit();
+    // {
+    //     var it = try db.getFacets(.{});
+    //     defer it.deinit();
 
+    //     while (it.next()) |facet| {
+    //         std.debug.print("{s}:{s} => {d}\n", .{ facet.name, facet.value, facet.count });
+    //     }
+    // }
+
+    {
+        var it = try db.children("category", "");
+        defer it.deinit();
         while (it.next()) |facet| {
             std.debug.print("{s}:{s} => {d}\n", .{ facet.name, facet.value, facet.count });
         }
