@@ -14,21 +14,12 @@ const Storage = @This();
 io: Io,
 db: *c.tidesdb_t,
 doc_cf: *c.tidesdb_column_family_t,
-idx_cf: *c.tidesdb_column_family_t,
 meta_cf: *c.tidesdb_column_family_t,
 
 pending_state: u1,
 pending_mutex: Io.RwLock,
 pending_queued_cf: *c.tidesdb_column_family_t,
 pending_upgrade_cf: *c.tidesdb_column_family_t,
-
-pub const Data = struct {
-    data: []const u8,
-
-    pub fn deinit(self: Data) void {
-        c.tidesdb_free(@constCast(self.data.ptr));
-    }
-};
 
 pub fn init(io: Io, path: [:0]const u8) !Storage {
     const db = blk: {
@@ -41,7 +32,6 @@ pub fn init(io: Io, path: [:0]const u8) !Storage {
     };
     errdefer _ = c.tidesdb_close(db);
 
-    const idx_cf = try getOrCreateColumnFamily(db, "idx");
     const doc_cf = try getOrCreateColumnFamily(db, "doc");
     const meta_cf = try getOrCreateColumnFamily(db, "meta");
     var pending_queued_cf = try getOrCreateColumnFamily(db, "qpnd");
@@ -64,7 +54,6 @@ pub fn init(io: Io, path: [:0]const u8) !Storage {
     return .{
         .io = io,
         .db = db,
-        .idx_cf = idx_cf,
         .doc_cf = doc_cf,
         .meta_cf = meta_cf,
         .pending_mutex = .init,
@@ -122,7 +111,6 @@ pub fn getPendingDocuments(self: *Storage) !PendingDocumentIterator {
             return .{
                 .it = it,
                 .doc_cf = self.doc_cf,
-                .idx_cf = self.idx_cf,
                 .pending_cf = self.pending_upgrade_cf,
             };
         }
@@ -142,25 +130,17 @@ pub fn getPendingDocuments(self: *Storage) !PendingDocumentIterator {
 
     return .{
         .doc_cf = self.doc_cf,
-        .idx_cf = self.idx_cf,
         .pending_cf = self.pending_upgrade_cf,
         .it = try self.iterator(self.pending_upgrade_cf),
     };
 }
 
-pub fn getIndex(self: *const Storage, name: []const u8) !?Data {
-    return self.get(self.idx_cf, name);
+// Every committed document. Key is the u32 id, value is the encoded FacetKeys.
+pub fn getDocuments(self: *const Storage) !Iterator {
+    return self.iterator(self.doc_cf);
 }
 
-pub fn insertIndex(self: *const Storage, name: []const u8, data: []const u8) !void {
-    return self.put(self.idx_cf, name, data);
-}
-
-pub fn getIndexes(self: *const Storage) !Iterator {
-    return self.iterator(self.idx_cf);
-}
-
-fn get(self: *const Storage, cf: *c.tidesdb_column_family_t, key: []const u8) !?Data {
+fn get(self: *const Storage, cf: *c.tidesdb_column_family_t, key: []const u8) !?[]u8 {
     var txn_: ?*c.tidesdb_txn_t = null;
     try check(c.tidesdb_txn_begin(self.db, &txn_));
 
@@ -169,7 +149,7 @@ fn get(self: *const Storage, cf: *c.tidesdb_column_family_t, key: []const u8) !?
     errdefer _ = c.tidesdb_txn_rollback(txn);
     const raw = try getTxn(txn, cf, key);
     try check(c.tidesdb_txn_commit(txn));
-    return if (raw) |r| .{ .data = r } else null;
+    return raw;
 }
 
 fn getTxn(txn: *c.tidesdb_txn_t, cf: *c.tidesdb_column_family_t, key: []const u8) !?[]u8 {
@@ -283,10 +263,16 @@ pub const Iterator = struct {
         return v[0..l];
     }
 
+    // tidesdb returns a null pointer for an empty value (e.g. a pending
+    // delete). That comes back as a static empty slice, which must not be freed:
+    // use freeValue.
     pub fn value(self: Iterator) ![]u8 {
         var l: usize = 0;
         var v: [*c]u8 = undefined;
         try check(c.tidesdb_iter_value(self.it, &v, &l));
+        if (v == null) {
+            return &.{};
+        }
         return v[0..l];
     }
 };
@@ -294,7 +280,6 @@ pub const Iterator = struct {
 const PendingDocumentIterator = struct {
     it: Iterator,
     doc_cf: *c.tidesdb_column_family_t,
-    idx_cf: *c.tidesdb_column_family_t,
     pending_cf: *c.tidesdb_column_family_t,
 
     const Action = union(enum) {
@@ -362,7 +347,7 @@ const PendingDocumentIterator = struct {
         const id: u32 = @bitCast(key[0..4].*);
 
         const value = try self.it.value();
-        errdefer c.tidesdb_free(@constCast(value.ptr));
+        errdefer freeValue(value);
 
         const existing = try getTxn(self.it.txn, self.doc_cf, key);
         errdefer if (existing) |e| {
@@ -370,7 +355,7 @@ const PendingDocumentIterator = struct {
         };
 
         if (value.len == 0) {
-            c.tidesdb_free(@constCast(value.ptr));
+            freeValue(value);
             return .{ .delete = .{
                 .id = id,
                 .old_facets = if (existing) |e| .{ .buf = e } else null,
@@ -406,14 +391,6 @@ const PendingDocumentIterator = struct {
     pub fn finish(self: *const PendingDocumentIterator) !void {
         const start = [1]u8{0};
         try check(c.tidesdb_txn_delete_range(self.it.txn, self.pending_cf, &start, 1, null, 0));
-    }
-
-    pub fn saveIndex(self: *const PendingDocumentIterator, name: []const u8, data: []const u8) !void {
-        try check(c.tidesdb_txn_put(self.it.txn, self.idx_cf, name.ptr, name.len, data.ptr, data.len, 0));
-    }
-
-    pub fn deleteIndex(self: *const PendingDocumentIterator, name: []const u8) !void {
-        try check(c.tidesdb_txn_delete(self.it.txn, self.idx_cf, name.ptr, name.len));
     }
 };
 
@@ -455,4 +432,11 @@ pub const FacetKeys = struct {
 
 pub fn free(str: ?[*]u8) void {
     c.tidesdb_free(str);
+}
+
+// For values from Iterator.value(), which may be a static empty slice.
+pub fn freeValue(value: []u8) void {
+    if (value.len != 0) {
+        c.tidesdb_free(value.ptr);
+    }
 }

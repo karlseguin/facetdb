@@ -44,12 +44,15 @@ pub const Set = extern struct {
         return create(allocator, set_name, handle);
     }
 
-    pub fn deserialize(allocator: Allocator, set_name: []const u8, serialized: []const u8) !*Set {
-        const handle = c.roaring_bitmap_portable_deserialize_safe(serialized.ptr, serialized.len) orelse {
-            return error.InvalidData;
-        };
-        errdefer c.roaring_bitmap_free(handle);
-        return create(allocator, set_name, handle);
+    // A private, mutable copy (ref == 1) with the same name.
+    pub fn clone(self: *const Set, allocator: Allocator) !*Set {
+        switch (self.kind) {
+            .roaring => {
+                const handle = c.roaring_bitmap_copy(self.data.roaring) orelse return error.OutOfMemory;
+                errdefer c.roaring_bitmap_free(handle);
+                return create(allocator, self.name(), handle);
+            },
+        }
     }
 
     pub fn deinit(self: *Set, allocator: Allocator) void {
@@ -60,6 +63,10 @@ pub const Set = extern struct {
             .roaring => c.roaring_bitmap_free(self.data.roaring),
         }
         allocator.free(self.allocation());
+    }
+
+    pub fn acquire(self: *Set) void {
+        _ = @atomicRmw(u32, &self.ref, .Add, 1, .monotonic);
     }
 
     // Takes ownership of handle on success.
@@ -95,10 +102,6 @@ pub const Set = extern struct {
         const n = self.name();
         const sep = std.mem.indexOfScalar(u8, n, 0) orelse return "";
         return n[sep + 1 ..];
-    }
-
-    pub fn acquire(self: *Set) void {
-        _ = @atomicRmw(u32, &self.ref, .Add, 1, .monotonic);
     }
 
     pub fn format(self: *const Set, writer: *Io.Writer) !void {
@@ -150,19 +153,6 @@ pub const Set = extern struct {
                 .roaring => c.roaring_bitmap_and_cardinality(self.data.roaring, other.data.roaring),
             },
         };
-    }
-
-    pub fn serialize(self: *const Set, allocator: Allocator) ![]const u8 {
-        switch (self.kind) {
-            .roaring => {
-                const handle = self.data.roaring;
-                const size = c.roaring_bitmap_portable_size_in_bytes(handle);
-                const buf = try allocator.alloc(u8, size);
-                const written = c.roaring_bitmap_portable_serialize(handle, buf.ptr);
-                std.debug.assert(written == size);
-                return buf;
-            },
-        }
     }
 
     // Only valid on an unpublished Set (i.e. in the Builder)
@@ -251,29 +241,45 @@ pub const Lookup = struct {
         }
     }
 
-    // Called once, at startup, before any other thread has access.
+    // Called once, at startup, before any other thread has access. The sets
+    // aren't persisted; they're rebuilt from every document's facet keys.
     pub fn loadAll(self: *Lookup) !void {
         const allocator = self.allocator;
 
-        var it = try self.storage.getIndexes();
+        var it = try self.storage.getDocuments();
         defer it.deinit();
 
         while (it.next()) {
-            const set = blk: {
-                const name = try it.key();
-                defer Storage.free(name.ptr);
+            const key = try it.key();
+            defer Storage.free(key.ptr);
+            if (key.len != 4) {
+                return error.InvalidData;
+            }
+            const id: u32 = @bitCast(key[0..4].*);
 
-                const value = try it.value();
-                defer Storage.free(value.ptr);
+            const value = try it.value();
+            defer Storage.freeValue(value);
 
-                break :blk try Set.deserialize(allocator, name, value);
-            };
-            errdefer set.deinit(allocator);
+            var facets: Storage.FacetKeys = .{ .buf = value };
+            while (try facets.next()) |facet_key| {
+                const bucket, const ctx = self.getBucket(facet_key);
+                const gop = try bucket.map.getOrPutAdapted(allocator, facet_key, ctx);
+                if (gop.found_existing == false) {
+                    errdefer bucket.map.removeByPtr(gop.key_ptr);
+                    gop.key_ptr.* = try Set.init(allocator, facet_key);
+                }
+                const set = gop.key_ptr.*;
+                switch (set.kind) {
+                    .roaring => c.roaring_bitmap_add(set.data.roaring, id),
+                }
+            }
+        }
 
-            const bucket, const ctx = self.getBucket(set.name());
-            const gop = try bucket.map.getOrPutAdapted(allocator, set.name(), ctx);
-            std.debug.assert(gop.found_existing == false);
-            gop.key_ptr.* = set;
+        for (&self.buckets) |*bucket| {
+            var sets = bucket.map.keyIterator();
+            while (sets.next()) |set| {
+                set.*.optimize();
+            }
         }
     }
 

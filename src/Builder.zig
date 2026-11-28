@@ -7,7 +7,6 @@ const Storage = @import("Storage.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const ArenaAllocator = std.heap.ArenaAllocator;
 
 const Builder = @This();
 
@@ -85,21 +84,11 @@ pub fn update(self: *Builder) !void {
         }
     }
 
-    var arena: std.heap.ArenaAllocator = .init(db.allocator);
-    defer arena.deinit();
-
     const sets = try collector.sets(db.allocator);
     defer db.allocator.free(sets);
 
     for (sets) |set| {
-        if (set.isEmpty()) {
-            try pendings.deleteIndex(set.name());
-        } else {
-            set.optimize();
-            defer _ = arena.reset(.retain_capacity);
-            const serialized = try set.serialize(arena.allocator());
-            try pendings.saveIndex(set.name(), serialized);
-        }
+        set.optimize();
     }
 
     // After this, publishing is infallible.
@@ -169,13 +158,12 @@ const Collector = struct {
             // We've already loaded the index during this upgrade run
             return gop.key_ptr.*;
         }
-        // key_ptr is undefined, so don't use remove(key), which would compare against it
         errdefer self.indexes.removeByPtr(gop.key_ptr);
 
         const set = blk: {
-            const stored = (try self.db.storage.getIndex(key)) orelse break :blk try Set.init(allocator, key);
-            defer stored.deinit();
-            break :blk try Set.deserialize(allocator, key, stored.data);
+            const published = self.db.indexes.get(key) orelse break :blk try Set.init(allocator, key);
+            defer published.deinit(allocator);
+            break :blk try published.clone(allocator);
         };
 
         gop.key_ptr.* = set;
