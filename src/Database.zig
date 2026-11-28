@@ -2,6 +2,7 @@ const std = @import("std");
 const fdb = @import("facetdb");
 
 const Index = @import("Index.zig");
+const Filter = @import("Filter.zig");
 const Builder = @import("Builder.zig");
 const Storage = @import("Storage.zig");
 
@@ -53,66 +54,11 @@ pub fn deinit(self: *Database) void {
     allocator.destroy(self);
 }
 
-pub fn getFacets(self: *Database, opts: Index.IteratorOpts) !FacetIterator {
-    return .{
-        .it = try self.indexes.iterator(opts),
-    };
+pub fn query(self: *Database, q: *Filter.Query) !void {
+    if (try Filter.evaluate(self.allocator, &self.indexes, q.clauses)) |set| {
+        set.deinit(self.allocator);
+    }
 }
-
-// pub fn query(self: *Database, q: *fdb.Query) !void {
-//     // WIP
-//     var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
-//     defer arena_state.deinit();
-
-//     const arena = arena_state.allocator();
-
-//     var max_index_count: usize = 0;
-//     for (q.clauses) |c| {
-//         max_index_count += c.values.len;
-//     }
-
-//     var len: usize = 0;
-//     const all_arcs = try arena.alloc(*Index.Arc, max_index_count);
-
-//     defer for (all_arcs[0..len]) |arc| {
-//         self.indexes.release(arc);
-//     };
-
-//     var scratch: std.ArrayList(u8) = try .initCapacity(arena, 128);
-//     for (q.clauses) |c| {
-//         defer scratch.clearRetainingCapacity();
-//         const name_len = c.name.len + 1; // for the 0 separator
-//         try scratch.appendSlice(arena, c.name);
-//         try scratch.append(arena, 0);
-//         for (c.values) |facet_value| {
-//             defer scratch.shrinkRetainingCapacity(name_len);
-//             try scratch.appendSlice(arena, facet_value);
-//             all_arcs[len] = (try self.indexes.get(scratch.items)) orelse {
-//                 continue;
-//             };
-//             len += 1;
-//         }
-//     }
-
-//     if (len == 0) {
-//         q.diag.ok = false;
-//         return;
-//     }
-//     const arcs = all_arcs[0..len];
-
-//     std.mem.sortUnstable(*Index.Arc, arcs, {}, struct {
-//         fn lessThan(_: void, lhs: *Index.Arc, rhs: *Index.Arc) bool {
-//             return lhs.index.count() < rhs.index.count();
-//         }
-//     }.lessThan);
-
-//     // TODO this leaks indexes
-//     var result = arcs[0].index;
-//     for (arcs[1..]) |arc| {
-//         result = try result.intersect(arc.index);
-//     }
-//     std.debug.print("{f}", .{result});
-// }
 
 // The direct children of a node, sorted by name. value "" is the facet's top
 // level.

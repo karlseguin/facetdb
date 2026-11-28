@@ -4,6 +4,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // The self-hosted backend compiles much faster but barely optimizes.
+    const use_llvm = optimize != .debug;
+
     const croaring = b.dependency("croaring", .{});
     const roaring_c = b.addTranslateC(.{
         .root_source_file = croaring.path("include/roaring/roaring.h"),
@@ -72,7 +75,7 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{
         .name = "facetdb",
-        .use_llvm = false,
+        .use_llvm = use_llvm,
         .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -93,7 +96,7 @@ pub fn build(b: *std.Build) void {
 
     const import_exe = b.addExecutable(.{
         .name = "facetdb-import",
-        .use_llvm = false,
+        .use_llvm = use_llvm,
         .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -111,6 +114,27 @@ pub fn build(b: *std.Build) void {
     import_step.dependOn(&import_cmd.step);
     import_cmd.step.dependOn(b.getInstallStep());
     import_cmd.addPassthruArgs();
+
+    const bench_exe = b.addExecutable(.{
+        .name = "facetdb-bench",
+        .use_llvm = use_llvm,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .root_source_file = b.path("src/cmd/bench.zig"),
+            .imports = &.{
+                .{ .name = "facetdb", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(bench_exe);
+
+    const bench_step = b.step("bench", "Benchmark queries against test-db");
+    const bench_cmd = b.addRunArtifact(bench_exe);
+    bench_cmd.stdio = .inherit;
+    bench_step.dependOn(&bench_cmd.step);
+    bench_cmd.step.dependOn(b.getInstallStep());
+    bench_cmd.addPassthruArgs();
 
     const tests = b.addTest(.{ .root_module = mod });
     const test_step = b.step("test", "Run unit tests");

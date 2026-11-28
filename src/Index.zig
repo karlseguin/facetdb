@@ -132,7 +132,7 @@ pub const Set = extern struct {
         };
     }
 
-    // The result is a new, unnamed Set with a ref of 1.
+    // The result is a new unnamed Set with a ref of 1.
     pub fn intersect(self: *const Set, allocator: Allocator, other: *const Set) !*Set {
         switch (self.kind) {
             .roaring => switch (other.kind) {
@@ -145,6 +145,31 @@ pub const Set = extern struct {
                 },
             },
         }
+    }
+
+    // Only valid on an unpublished Set, e.g. one returned by intersect.
+    pub fn intersectInPlace(self: *Set, other: *const Set) void {
+        switch (self.kind) {
+            .roaring => switch (other.kind) {
+                .roaring => c.roaring_bitmap_and_inplace(self.data.roaring, other.data.roaring),
+            },
+        }
+    }
+
+    // The result is a new, unnamed Set with a ref of 1.
+    pub fn unionAll(allocator: Allocator, sets: []const *const Set) !*Set {
+        const handles = try allocator.alloc(*const c.roaring_bitmap_t, sets.len);
+        defer allocator.free(handles);
+        for (sets, handles) |set, *h| {
+            h.* = switch (set.kind) {
+                .roaring => set.data.roaring,
+            };
+        }
+        const handle = c.roaring_bitmap_or_many(handles.len, @ptrCast(handles.ptr)) orelse {
+            return error.OutOfMemory;
+        };
+        errdefer c.roaring_bitmap_free(handle);
+        return create(allocator, "", handle);
     }
 
     pub fn intersectCount(self: *const Set, other: *const Set) u64 {
@@ -238,8 +263,18 @@ pub const Children = struct {
     }
 
     // Takes ownership of bytes on success. ends[i] is where name i ends. The
-    // names don't have to be sorted.
-    fn initOwned(allocator: Allocator, bytes: []u8, ends: []const usize) !*Children {
+    // names don't have to be sorted, but must all share the first
+    // prefix_len bytes (i.e. parent ++ boundary), which sorting skips.
+    fn initOwned(allocator: Allocator, bytes: []u8, ends: []const usize, prefix_len: usize) !*Children {
+        if (comptime fdb.IS_DEBUG) {
+            var start: usize = 0;
+            const prefix = bytes[0..prefix_len];
+            for (ends) |end| {
+                std.debug.assert(std.mem.eql(u8, prefix, bytes[start..start + prefix_len]));
+                start = end;
+            }
+        }
+
         const self = try allocator.create(Children);
         errdefer allocator.destroy(self);
 
@@ -251,9 +286,9 @@ pub const Children = struct {
             start = end;
         }
 
-        std.mem.sortUnstable([]const u8, names, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
+        std.mem.sortUnstable([]const u8, names, prefix_len, struct {
+            fn lessThan(skip: usize, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a[skip..], b[skip..]);
             }
         }.lessThan);
 
@@ -503,7 +538,7 @@ pub const Lookup = struct {
             const bytes = try p.bytes.toOwnedSlice(allocator);
             errdefer allocator.free(bytes);
 
-            const list = try Children.initOwned(allocator, bytes, p.ends.items);
+            const list = try Children.initOwned(allocator, bytes, p.ends.items, kv.key_ptr.len + 1);
             errdefer list.deinit(allocator);
 
             const key = try allocator.dupe(u8, kv.key_ptr.*);
@@ -568,6 +603,10 @@ pub const Lookup = struct {
         var ends: std.ArrayList(usize) = .empty;
         defer ends.deinit(allocator);
 
+        // name => name:x, name:a => name:a/x
+        const sep = self.hierarchy_sep;
+        const boundary: u8 = if (std.mem.indexOfScalar(u8, parent, 0) == null) 0 else sep;
+
         for (&self.buckets) |*bucket| {
             bucket.mutex.lockSharedUncancelable(io);
             defer bucket.mutex.unlockShared(io);
@@ -577,16 +616,24 @@ pub const Lookup = struct {
                 // Copied under the bucket's lock: an update can replace (and
                 // free) the set once we release it.
                 const n = key_ptr.*.name();
-                if (std.mem.eql(u8, parentKey(n, self.hierarchy_sep), parent)) {
-                    try bytes.appendSlice(allocator, n);
-                    try ends.append(allocator, bytes.items.len);
+
+                if (std.mem.startsWith(u8, n, parent) == false) {
+                    continue;
                 }
+                if (n.len < parent.len + 2 or n[parent.len] != boundary) {
+                    continue;
+                }
+                if (std.mem.indexOfScalarPos(u8, n, parent.len + 1, sep) != null) {
+                    continue;
+                }
+                try bytes.appendSlice(allocator, n);
+                try ends.append(allocator, bytes.items.len);
             }
         }
 
         const owned = try bytes.toOwnedSlice(allocator);
         errdefer allocator.free(owned);
-        return Children.initOwned(allocator, owned, ends.items);
+        return Children.initOwned(allocator, owned, ends.items, parent.len + 1);
     }
 
     // Everything that can fail about publishing these sets. Called by the

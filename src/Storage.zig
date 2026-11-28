@@ -486,7 +486,16 @@ pub const FacetKeys = struct {
         if (value[0] == sep or value[value.len - 1] == sep) {
             return true;
         }
-        return std.mem.indexOf(u8, value, &.{ sep, sep }) != null;
+        // indexOfScalar is much faster than indexOf(&.{sep, sep})
+        var i: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, value, i, sep)) |pos| {
+            // can't be the last byte, we checked above
+            if (value[pos + 1] == sep) {
+                return true;
+            }
+            i = pos + 1;
+        }
+        return false;
     }
 
     // The keys are slices into the FacetKeys' buf and scratch. Reuse it
