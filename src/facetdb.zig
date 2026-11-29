@@ -1,6 +1,8 @@
 const std = @import("std");
 
 pub const Set = @import("Set.zig").Set;
+// only for the benchmark's memory accounting
+pub const roaring = @import("roaring_c");
 pub const Query = @import("Query.zig");
 pub const Config = @import("Config.zig");
 pub const Database = @import("Database.zig");

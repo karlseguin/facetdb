@@ -78,6 +78,30 @@ pub fn build(b: *std.Build) !void {
         import_cmd.addPassthruArgs();
     }
 
+
+    {
+        const bench_exe = b.addExecutable(.{
+            .name = "facetdb-bench",
+            .use_llvm = use_llvm,
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .root_source_file = b.path("src/cmd/bench.zig"),
+                .imports = &.{
+                    .{ .name = "facetdb", .module = mod },
+                },
+            }),
+        });
+        b.installArtifact(bench_exe);
+
+        const bench_step = b.step("bench", "Benchmark queries against test-db");
+        const bench_cmd = b.addRunArtifact(bench_exe);
+        bench_cmd.stdio = .inherit;
+        bench_step.dependOn(&bench_cmd.step);
+        bench_cmd.step.dependOn(b.getInstallStep());
+        bench_cmd.addPassthruArgs();
+    }
+
     {
         // zig build test --fuzz -Dfuzz
         // -- fuzz needs llvm and the default test runner
