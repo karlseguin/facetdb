@@ -1,10 +1,11 @@
 const std = @import("std");
 const fdb = @import("facetdb");
 
-const Index = @import("Index.zig");
-const Filter = @import("Filter.zig");
+const Query = @import("Query.zig");
+const Sorted = @import("Sorted.zig");
 const Builder = @import("Builder.zig");
 const Storage = @import("Storage.zig");
+const Snapshot = @import("Snapshot.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -15,8 +16,10 @@ io: Io,
 builder: Builder,
 storage: Storage,
 allocator: Allocator,
-indexes: Index.Lookup,
-hierarchy_sep: u8,
+schema: Snapshot.Schema,
+arena: std.heap.ArenaAllocator,
+// The current snapshot used by queries, builder replaces it
+current: Snapshot.Current,
 
 pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
     const storage = try Storage.init(io, config.db_path);
@@ -25,55 +28,93 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
     const self = try allocator.create(Database);
     errdefer allocator.destroy(self);
 
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    errdefer arena.deinit();
+
+    const sort_fields = try arena.allocator().alloc([]const u8, config.sort_fields.len);
+    for (sort_fields, config.sort_fields) |*field, name| {
+        field.* = try arena.allocator().dupe(u8, name);
+    }
+
     self.* = .{
         .io = io,
+        .arena = arena,
         .storage = storage,
         .allocator = allocator,
         .builder = undefined,
-        .indexes = undefined,
-        .hierarchy_sep = config.hierarchy_sep,
+        .current = undefined,
+        .schema = .{
+            .sort_fields = sort_fields,
+            .hierarchy_sep = config.hierarchy_sep,
+        },
     };
-    self.indexes = try .init(self);
-    errdefer self.indexes.deinit();
 
     self.builder = .init(self);
     errdefer self.builder.deinit();
 
-    try self.indexes.loadAll();
-    try self.indexes.preload(config.preload_children);
+    self.current = .init(try Snapshot.initEmpty(&self.builder.state.pool, &self.schema));
+    errdefer self.current.get().destroy();
 
+    try self.builder.load();
     return self;
 }
 
+// assumes no more threads are using the database, and that every Result
+// and iterator was deinit'd
 pub fn deinit(self: *Database) void {
-    self.indexes.deinit();
-    self.storage.deinit();
+    self.current.get().destroy();
     self.builder.deinit();
+    self.storage.deinit();
+    self.arena.deinit();
 
     const allocator = self.allocator;
     allocator.destroy(self);
 }
 
-pub fn query(self: *Database, q: *Filter.Query) !void {
-    if (try Filter.evaluate(self.allocator, &self.indexes, q.clauses)) |set| {
-        set.deinit(self.allocator);
-    }
+// The caller must deinit the result
+pub fn query(self: *Database, allocator: Allocator, q: Query) !Query.Result {
+    const snapshot = self.current.acquire();
+    errdefer snapshot.release();
+    return q.run(allocator, snapshot, &self.schema);
 }
 
 // The direct children of a node, sorted by name. value "" is the facet's top
 // level.
 pub fn children(self: *Database, name: []const u8, value: []const u8) !ChildIterator {
-    if (value.len == 0) {
-        return .{ .lookup = &self.indexes, .list = try self.indexes.getChildren(name) };
-    }
+    const snapshot = self.current.acquire();
+    errdefer snapshot.release();
 
-    const parent = try std.mem.concat(self.allocator, u8, &.{ name, "\x00", value });
-    defer self.allocator.free(parent);
-    return .{ .lookup = &self.indexes, .list = try self.indexes.getChildren(parent) };
+    const parent = blk: {
+        if (value.len == 0) {
+            break :blk snapshot.find(name);
+        }
+        const key = try std.mem.concat(self.allocator, u8, &.{ name, "\x00", value });
+        defer self.allocator.free(key);
+        break :blk snapshot.find(key);
+    };
+
+    return .{
+        .snapshot = snapshot,
+        .ids = if (parent) |id| snapshot.children(id) else &.{},
+    };
 }
 
+// Queues the document, replacing what it had. It isn't visible until update.
+// The indexes are arrays over the document ids
 pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
-    // TODO: facet name.len + value.len < std.math.maxInt(u16) - 1
+    for (facets.ptr[0..facets.len]) |facet| {
+        if (@as(usize, facet.name.len) + 1 + facet.value.len > std.math.maxInt(u16)) {
+            return error.FacetTooLong;
+        }
+        if (self.schema.sort_fields.len == 0) {
+            continue;
+        }
+        if (self.schema.sortField(facet.name.ptr[0..facet.name.len]) != null) {
+            if (Sorted.isMissing(Sorted.parse(facet.value.ptr[0..facet.value.len]))) {
+                return error.InvalidSortValue;
+            }
+        }
+    }
     try self.storage.queueUpsert(self.allocator, id, facets);
 }
 
@@ -81,56 +122,29 @@ pub fn deleteDocument(self: *Database, id: u32) !void {
     try self.storage.queueDelete(id);
 }
 
+// Applies everything that was queued. Builds the next generation of the
+// indexes and then swaps it out as the current one (running queries can safely
+// continue to use their generation)
 pub fn update(self: *Database) !void {
     return self.builder.update();
 }
 
-const Pending = extern struct {
-    id: u32,
-    facets: fdb.Facets,
-};
-
-pub const FacetIterator = struct {
-    it: Index.Lookup.Iterator,
-
-    pub fn deinit(self: *FacetIterator) void {
-        self.it.deinit();
-    }
-
-    // name and value are valid until deinit
-    pub fn next(self: *FacetIterator) ?struct { name: []const u8, value: []const u8, count: u64 } {
-        const set = self.it.next() orelse return null;
-        return .{
-            .name = set.facetName(),
-            .value = set.facetValue(),
-            .count = set.count(),
-        };
-    }
-};
-
 pub const ChildIterator = struct {
     i: usize = 0,
-    lookup: *Index.Lookup,
-    list: *Index.Children,
+    ids: []const u32,
+    snapshot: *Snapshot,
 
     pub fn deinit(self: *ChildIterator) void {
-        self.list.deinit(self.lookup.allocator);
+        self.snapshot.release();
     }
 
     // name and value are valid until deinit
     pub fn next(self: *ChildIterator) ?struct { name: []const u8, value: []const u8, count: u64 } {
-        const names = self.list.names;
-        while (self.i < names.len) {
-            const key = names[self.i];
-            self.i += 1;
-
-            // removed by an update since we got the list
-            const set = self.lookup.get(key) orelse continue;
-            defer set.deinit(self.lookup.allocator);
-
-            const sep = std.mem.indexOfScalar(u8, key, 0).?;
-            return .{ .name = key[0..sep], .value = key[sep + 1 ..], .count = set.count() };
+        if (self.i == self.ids.len) {
+            return null;
         }
-        return null;
+        const set = self.snapshot.set(self.ids[self.i]);
+        self.i += 1;
+        return .{ .name = set.facetName(), .value = set.facetValue(), .count = set.count };
     }
 };

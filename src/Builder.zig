@@ -1,9 +1,10 @@
 const std = @import("std");
 const fdb = @import("facetdb");
 
-const Index = @import("Index.zig");
-const Set = Index.Set;
+const tuning = @import("tuning.zig");
 const Storage = @import("Storage.zig");
+const Snapshot = @import("Snapshot.zig");
+const Transition = @import("Transition.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -12,16 +13,65 @@ const Builder = @This();
 
 db: *fdb.Database,
 update_mutex: Io.Mutex,
+// Only used with update_mutex held
+state: Transition.State,
 
 pub fn init(db: *fdb.Database) Builder {
     return .{
         .db = db,
         .update_mutex = .init,
+        .state = .init(db.allocator),
     };
 }
 
 pub fn deinit(self: *Builder) void {
-    _ = self;
+    self.state.deinit();
+}
+
+// Called once, at startup, before any other thread has access.
+pub fn load(self: *Builder) !void {
+    const db = self.db;
+    const allocator = db.allocator;
+
+    var expanded: Storage.FacetKeys.Expanded = .{};
+    defer expanded.deinit(allocator);
+
+    var it = try db.storage.getDocuments();
+    defer it.deinit();
+
+    var more = true;
+    while (more) {
+        var transition: Transition = try .init(allocator, &db.schema, &self.state, db.current.get());
+        defer transition.deinit();
+
+        // In batches: what a Transition collects is larger than the indexes
+        // it produces.
+        var count: usize = 0;
+        while (count < tuning.load_batch) : (count += 1) {
+            if (it.next() == false) {
+                more = false;
+                break;
+            }
+            const key = try it.key();
+            defer Storage.free(key.ptr);
+            if (key.len != 4) {
+                return error.InvalidData;
+            }
+            const id: u32 = @bitCast(key[0..4].*);
+
+            const value = try it.value();
+            defer Storage.freeValue(value);
+
+            const facets: Storage.FacetKeys = .{ .buf = value };
+            try facets.expand(allocator, &expanded, &db.schema);
+            try transition.change(id, null, expanded.doc());
+        }
+
+        if (transition.isEmpty() == false) {
+            try transition.finish();
+            db.current.publish(transition.commit());
+        }
+    }
 }
 
 pub fn update(self: *Builder) !void {
@@ -30,11 +80,12 @@ pub fn update(self: *Builder) !void {
     self.update_mutex.lockUncancelable(db.io);
     defer self.update_mutex.unlock(db.io);
 
-    var collector = Collector.init(db);
-    defer collector.deinit();
-
     const allocator = db.allocator;
-    const sep = db.hierarchy_sep;
+    const schema = &db.schema;
+
+    // We're the only one that replaces it, so there's no need to acquire it.
+    var transition: Transition = try .init(allocator, schema, &self.state, db.current.get());
+    defer transition.deinit();
 
     var old_keys: Storage.FacetKeys.Expanded = .{};
     defer old_keys.deinit(allocator);
@@ -54,20 +105,16 @@ pub fn update(self: *Builder) !void {
                 try pendings.deleteDocument(document_id);
 
                 const old_facets = change.old_facets orelse continue;
-                try old_facets.expand(allocator, &old_keys, sep);
-                for (old_keys.keys.items) |key| {
-                    try collector.removeFromFacet(document_id, key);
-                }
+                try old_facets.expand(allocator, &old_keys, schema);
+                try transition.change(document_id, old_keys.doc(), null);
             },
             .insert => |change| {
                 defer change.deinit();
                 const document_id = change.id;
                 try pendings.saveDocument(document_id, change.new_facets);
 
-                try change.new_facets.expand(allocator, &new_keys, sep);
-                for (new_keys.keys.items) |key| {
-                    try collector.addToFacet(document_id, key);
-                }
+                try change.new_facets.expand(allocator, &new_keys, schema);
+                try transition.change(document_id, null, new_keys.doc());
             },
             .update => |change| {
                 defer change.deinit();
@@ -77,126 +124,25 @@ pub fn update(self: *Builder) !void {
                 }
 
                 const document_id = change.id;
-                try change.old_facets.expand(allocator, &old_keys, sep);
-                try change.new_facets.expand(allocator, &new_keys, sep);
-
-                // both are sorted and deduped
-                const old = old_keys.keys.items;
-                const new = new_keys.keys.items;
-                var i: usize = 0;
-                var j: usize = 0;
-                while (i < old.len and j < new.len) {
-                    switch (std.mem.order(u8, old[i], new[j])) {
-                        .eq => {
-                            i += 1;
-                            j += 1;
-                        },
-                        .lt => {
-                            try collector.removeFromFacet(document_id, old[i]);
-                            i += 1;
-                        },
-                        .gt => {
-                            try collector.addToFacet(document_id, new[j]);
-                            j += 1;
-                        },
-                    }
-                }
-                for (old[i..]) |key| {
-                    try collector.removeFromFacet(document_id, key);
-                }
-                for (new[j..]) |key| {
-                    try collector.addToFacet(document_id, key);
-                }
+                try change.old_facets.expand(allocator, &old_keys, schema);
+                try change.new_facets.expand(allocator, &new_keys, schema);
+                try transition.change(document_id, old_keys.doc(), new_keys.doc());
                 try pendings.saveDocument(document_id, change.new_facets);
             },
         }
     }
 
-    const sets = try collector.sets(db.allocator);
-    defer db.allocator.free(sets);
-
-    for (sets) |set| {
-        set.optimize();
+    if (transition.isEmpty()) {
+        try pendings.finish();
+        return pendings.commit();
     }
 
-    db.indexes.structure_mutex.lockUncancelable(db.io);
-    defer db.indexes.structure_mutex.unlock(db.io);
-
-    // After this, publishing is infallible.
-    var plan = try db.indexes.prepare(sets);
-    defer plan.deinit(allocator);
+    // Everything that can fail about the next generation happens here...
+    try transition.finish();
 
     try pendings.finish();
     try pendings.commit();
 
-    db.indexes.publish(&plan);
-    // ownership of every set was handed to db.indexes
-    collector.indexes.clearRetainingCapacity();
+    // ...because, once committed, memory has to match what's stored.
+    db.current.publish(transition.commit());
 }
-
-const Collector = struct {
-    db: *fdb.Database,
-    allocator: Allocator,
-    // The sets are private to the builder (ref == 1) until published.
-    indexes: Set.Map,
-
-    fn init(db: *fdb.Database) Collector {
-        return .{
-            .db = db,
-            .indexes = .empty,
-            .allocator = db.allocator,
-        };
-    }
-
-    fn deinit(self: *Collector) void {
-        const allocator = self.allocator;
-        var it = self.indexes.keyIterator();
-        while (it.next()) |set| {
-            set.*.deinit(allocator);
-        }
-        self.indexes.deinit(allocator);
-    }
-
-    fn sets(self: *const Collector, allocator: Allocator) ![]*Set {
-        const result = try allocator.alloc(*Set, self.indexes.count());
-        var it = self.indexes.keyIterator();
-        var i: usize = 0;
-        while (it.next()) |set| : (i += 1) {
-            result[i] = set.*;
-        }
-        return result;
-    }
-
-    fn removeFromFacet(self: *Collector, id: u32, key: []const u8) !void {
-        const set = try self.loadIndex(key);
-        switch (set.kind) {
-            .roaring => Index.c.roaring_bitmap_remove(set.data.roaring, id),
-        }
-    }
-
-    fn addToFacet(self: *Collector, id: u32, key: []const u8) !void {
-        const set = try self.loadIndex(key);
-        switch (set.kind) {
-            .roaring => Index.c.roaring_bitmap_add(set.data.roaring, id),
-        }
-    }
-
-    fn loadIndex(self: *Collector, key: []const u8) !*Set {
-        const allocator = self.allocator;
-        const gop = try self.indexes.getOrPutAdapted(allocator, key, Set.NameContext.init(key));
-        if (gop.found_existing) {
-            // We've already loaded the index during this upgrade run
-            return gop.key_ptr.*;
-        }
-        errdefer self.indexes.removeByPtr(gop.key_ptr);
-
-        const set = blk: {
-            const published = self.db.indexes.get(key) orelse break :blk try Set.init(allocator, key);
-            defer published.deinit(allocator);
-            break :blk try published.clone(allocator);
-        };
-
-        gop.key_ptr.* = set;
-        return set;
-    }
-};

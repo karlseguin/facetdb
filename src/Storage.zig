@@ -2,6 +2,10 @@ const std = @import("std");
 const fdb = @import("facetdb");
 const c = @import("tidesdb_c");
 
+const Sorted = @import("Sorted.zig");
+const Schema = @import("Snapshot.zig").Schema;
+const Transition = @import("Transition.zig");
+
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -417,9 +421,16 @@ pub const FacetKeys = struct {
     // Fills `out` with FacetKeys expanded to their full hierachy. name:a/b/c
     // gives name:a, name:a/b and name:a/b/c. Empty segments are skipped, so
     // name:/a//b/ gives name:a and name:a/b.
-    pub fn expand(self: FacetKeys, allocator: Allocator, out: *Expanded, sep: u8) !void {
+    //
+    // Sort fields aren't keys, they're parsed into out.values. The last one
+    // wins if a field is repeated.
+    pub fn expand(self: FacetKeys, allocator: Allocator, out: *Expanded, schema: *const Schema) !void {
+        const sep = schema.hierarchy_sep;
         out.keys.clearRetainingCapacity();
         out.scratch.clearRetainingCapacity();
+
+        try out.values.resize(allocator, schema.sort_fields.len);
+        @memset(out.values.items, Sorted.missing);
 
         // Keys with empty segments are rebuilt in scratch. They're never longer
         // than the raw key.
@@ -431,6 +442,13 @@ pub const FacetKeys = struct {
             // it's easier.
             const name_end = std.mem.indexOfScalar(u8, key, 0) orelse return error.InvalidData;
             const value = key[name_end + 1 ..];
+
+            if (schema.sort_fields.len != 0) {
+                if (schema.sortField(key[0..name_end])) |field| {
+                    out.values.items[field] = Sorted.parse(value);
+                    continue;
+                }
+            }
 
             var segments = std.mem.tokenizeScalar(u8, value, sep);
             if (hasEmptySegment(value, sep) == false) {
@@ -503,10 +521,17 @@ pub const FacetKeys = struct {
     pub const Expanded = struct {
         keys: std.ArrayList([]const u8) = .empty,
         scratch: std.ArrayList(u8) = .empty,
+        // one per sort field
+        values: std.ArrayList(f64) = .empty,
 
         pub fn deinit(self: *Expanded, allocator: Allocator) void {
             self.keys.deinit(allocator);
             self.scratch.deinit(allocator);
+            self.values.deinit(allocator);
+        }
+
+        pub fn doc(self: *const Expanded) Transition.Doc {
+            return .{ .keys = self.keys.items, .values = self.values.items };
         }
     };
 };
