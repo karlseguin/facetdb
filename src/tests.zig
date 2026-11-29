@@ -1,0 +1,1101 @@
+// Tests for the indexes and queries. Most of them compare what a Snapshot
+// (and queries run against it) says with a naive model of the documents.
+//
+// `zig build test` runs these twice: with the real page/leaf/chunk sizes and
+// with tiny ones (see tuning.zig), where a few hundred documents are enough to
+// split, merge and share every structure.
+//
+// The fuzzer can drive the same model test (see -Dfuzz in build.zig):
+//   zig build test --fuzz -Dfuzz
+const std = @import("std");
+const fdb = @import("facetdb");
+
+const Set = @import("Set.zig").Set;
+const Query = @import("Query.zig");
+const Sorted = @import("Sorted.zig");
+const Snapshot = @import("Snapshot.zig");
+const Transition = @import("Transition.zig");
+const expectSet = @import("Set.zig").expectSet;
+
+const testing = @import("testing.zig");
+const Allocator = std.mem.Allocator;
+
+// ---------------------------------------------------------------------------
+// Where the randomness comes from: a seed, or the fuzzer.
+// ---------------------------------------------------------------------------
+const Source = union(enum) {
+    random: std.Random,
+    smith: *std.testing.Smith,
+
+    // 0..n-1
+    fn below(self: Source, n: u32) u32 {
+        return switch (self) {
+            .random => |r| r.uintLessThan(u32, n),
+            .smith => |s| s.valueRangeLessThan(u32, 0, n),
+        };
+    }
+
+    fn chance(self: Source, percent: u32) bool {
+        return self.below(100) < percent;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// The facets documents can have, and the sets ("name\x00value", with every
+// ancestor of a hierarchical value) that they expand to.
+// ---------------------------------------------------------------------------
+const max_keys = 128;
+const Mask = std.StaticBitSet(max_keys);
+const sort_fields = [_][]const u8{ "price", "rating" };
+const sep = '/';
+
+const Universe = struct {
+    arena: std.heap.ArenaAllocator,
+    // what a document can be given
+    raws: []Raw,
+    // raws[groups[g].start..][0..groups[g].len] have the name facet_names[g]
+    groups: [facet_names.len]Group,
+    // every set name, sorted
+    keys: [][]const u8,
+
+    const facet_names = [_][]const u8{ "store", "color", "cat", "tag", "brand" };
+
+    const Raw = struct {
+        name: []const u8,
+        value: []const u8,
+        // the keys it expands to
+        mask: Mask,
+    };
+
+    const Group = struct {
+        start: usize,
+        len: usize,
+    };
+
+    fn init(allocator: Allocator) !Universe {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var raws: std.ArrayList(Raw) = .empty;
+        var groups: [facet_names.len]Group = undefined;
+
+        const fixed = [_][]const []const u8{
+            &.{ "us", "sg", "ca" },
+            &.{ "red", "green", "blue", "black", "white" },
+            &.{ "a", "a/b", "a/b/c", "a/b/d", "a/e", "f", "f/g", "h/i/j", "k" },
+        };
+        for (fixed, 0..) |values, g| {
+            groups[g] = .{ .start = raws.items.len, .len = values.len };
+            for (values) |value| {
+                try raws.append(a, .{ .name = facet_names[g], .value = value, .mask = .empty });
+            }
+        }
+        for ([_]usize{ 24, 60 }, 3..) |count, g| {
+            groups[g] = .{ .start = raws.items.len, .len = count };
+            for (0..count) |i| {
+                const value = try std.fmt.allocPrint(a, "{c}{d:0>3}", .{ facet_names[g][0], i });
+                try raws.append(a, .{ .name = facet_names[g], .value = value, .mask = .empty });
+            }
+        }
+
+        // name:a/b/c => name:a, name:a/b, name:a/b/c
+        var keys: std.ArrayList([]const u8) = .empty;
+        for (raws.items) |raw| {
+            var end: usize = 0;
+            while (end < raw.value.len) {
+                end = std.mem.indexOfScalarPos(u8, raw.value, end + 1, sep) orelse raw.value.len;
+                const key = try std.mem.concat(a, u8, &.{ raw.name, "\x00", raw.value[0..end] });
+                for (keys.items) |existing| {
+                    if (std.mem.eql(u8, existing, key)) break;
+                } else try keys.append(a, key);
+            }
+        }
+        std.mem.sortUnstable([]const u8, keys.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+        std.debug.assert(keys.items.len <= max_keys);
+
+        var self: Universe = .{ .arena = arena, .raws = raws.items, .groups = groups, .keys = keys.items };
+        for (self.raws) |*raw| {
+            var end: usize = 0;
+            while (end < raw.value.len) {
+                end = std.mem.indexOfScalarPos(u8, raw.value, end + 1, sep) orelse raw.value.len;
+                const key = try std.mem.concat(a, u8, &.{ raw.name, "\x00", raw.value[0..end] });
+                raw.mask.set(self.keyIndex(key).?);
+            }
+        }
+        self.arena = arena;
+        return self;
+    }
+
+    fn deinit(self: *Universe) void {
+        self.arena.deinit();
+    }
+
+    fn keyIndex(self: *const Universe, key: []const u8) ?usize {
+        for (self.keys, 0..) |k, i| {
+            if (std.mem.eql(u8, k, key)) return i;
+        }
+        return null;
+    }
+
+    fn pick(self: *const Universe, src: Source, group: usize) usize {
+        const g = self.groups[group];
+        return g.start + src.below(@intCast(g.len));
+    }
+};
+
+// ---------------------------------------------------------------------------
+// The model: every document, naively.
+// ---------------------------------------------------------------------------
+const doc_slots = 360;
+
+// The first 300 are dense, the rest are spread out.
+fn docId(slot: usize) u32 {
+    return @intCast(if (slot < 300) slot else 5000 + (slot - 300) * 37);
+}
+
+const ModelDoc = struct {
+    exists: bool = false,
+    mask: Mask = .empty,
+    values: [sort_fields.len]f64 = @splat(Sorted.missing),
+    // indexes into Universe.raws
+    raws: [10]u8 = undefined,
+    raw_len: u8 = 0,
+
+    fn add(self: *ModelDoc, u: *const Universe, raw: usize) void {
+        self.raws[self.raw_len] = @intCast(raw);
+        self.raw_len += 1;
+        self.mask.setUnion(u.raws[raw].mask);
+    }
+
+    const prices = [_]f64{ -2, 0, 1.5, 3, 3, 10, 99.99, 1250 };
+
+    fn random(src: Source, u: *const Universe) ModelDoc {
+        var doc: ModelDoc = .{ .exists = true };
+        // exactly one store
+        doc.add(u, u.pick(src, 0));
+        for ([_]u32{ 3, 3, 4, 2 }, 1..) |max, group| {
+            for (0..src.below(max)) |_| {
+                doc.add(u, u.pick(src, group));
+            }
+        }
+        if (src.chance(75)) {
+            doc.values[0] = prices[src.below(prices.len)];
+        }
+        if (src.chance(50)) {
+            doc.values[1] = @floatFromInt(src.below(5));
+        }
+        return doc;
+    }
+};
+
+const Model = struct {
+    docs: [doc_slots]ModelDoc = @splat(.{}),
+
+    fn count(self: *const Model) usize {
+        var n: usize = 0;
+        for (self.docs) |doc| n += @intFromBool(doc.exists);
+        return n;
+    }
+
+    // how many documents each key has
+    fn keyCounts(self: *const Model) [max_keys]u32 {
+        var counts: [max_keys]u32 = @splat(0);
+        for (self.docs) |doc| {
+            if (doc.exists == false) continue;
+            var it = doc.mask.iterator(.{});
+            while (it.next()) |k| counts[k] += 1;
+        }
+        return counts;
+    }
+};
+
+const Change = struct {
+    slot: usize,
+    now: ?ModelDoc,
+};
+
+// A batch of changes: mostly small, sometimes most of the documents,
+// sometimes all of them deleted.
+fn randomChanges(src: Source, u: *const Universe, model: *const Model, buf: *[doc_slots]Change) []Change {
+    const kind = src.below(100);
+    var len: usize = 0;
+    if (kind < 4) {
+        for (model.docs, 0..) |doc, slot| {
+            if (doc.exists) {
+                buf[len] = .{ .slot = slot, .now = null };
+                len += 1;
+            }
+        }
+        return buf[0..len];
+    }
+
+    const wanted: usize = if (kind < 14) 40 + src.below(doc_slots - 40) else 1 + src.below(8);
+    // a document can only be changed once per batch
+    var used: std.StaticBitSet(doc_slots) = .empty;
+    // clustering makes small sets dense enough to become bitmaps
+    const cluster = src.chance(50);
+    const base = src.below(doc_slots);
+    for (0..wanted) |_| {
+        const slot = if (cluster) (base + src.below(30)) % doc_slots else src.below(doc_slots);
+        if (used.isSet(slot)) continue;
+        used.set(slot);
+        const delete = model.docs[slot].exists and src.chance(30);
+        buf[len] = .{ .slot = slot, .now = if (delete) null else ModelDoc.random(src, u) };
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+// ---------------------------------------------------------------------------
+// A Snapshot must be exactly what the model says.
+// ---------------------------------------------------------------------------
+fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe) !void {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    // ---- sets ----
+    const expected = try arena.alloc(std.ArrayList(u32), u.keys.len);
+    @memset(expected, .empty);
+    var all: std.ArrayList(u32) = .empty;
+    var postings: u64 = 0;
+    for (model.docs, 0..) |doc, slot| {
+        if (doc.exists == false) continue;
+        try all.append(arena, docId(slot));
+        var it = doc.mask.iterator(.{});
+        while (it.next()) |k| {
+            try expected[k].append(arena, docId(slot));
+            postings += 1;
+        }
+    }
+    try expectSet(snapshot.all, all.items);
+    try testing.expectEqual(all.items.len, snapshot.docCount());
+
+    var names: usize = 0;
+    // parent => its children's slot ids, in name order
+    var parents: std.StringArrayHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+    for (u.keys, expected) |key, docs| {
+        if (docs.items.len == 0) {
+            try testing.expectEqual(null, snapshot.find(key));
+            continue;
+        }
+        names += 1;
+        const id = snapshot.find(key) orelse return error.SetNotFound;
+        const set = snapshot.set(id);
+        try testing.expectEqual(key, set.name());
+        try expectSet(set, docs.items);
+        try testing.expectEqual(true, snapshot.get(key).? == set);
+
+        const gop = try parents.getOrPut(arena, Transition.parentKey(key, sep));
+        if (gop.found_existing == false) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(arena, id);
+    }
+
+    // ---- children ----
+    for (parents.keys(), parents.values()) |parent, children| {
+        const id = snapshot.find(parent) orelse return error.ParentNotFound;
+        try testing.expectEqualSlices(u32, children.items, snapshot.children(id));
+        if (std.mem.indexOfScalar(u8, parent, 0) == null) {
+            // a facet's own slot
+            names += 1;
+            try testing.expectEqual(parent, snapshot.set(id).name());
+            try testing.expectEqual(0, snapshot.set(id).count);
+        }
+    }
+    for (Universe.facet_names) |name| {
+        if (parents.contains(name) == false) {
+            try testing.expectEqual(null, snapshot.find(name));
+        }
+    }
+    try testing.expectEqual(null, snapshot.find("nope"));
+    try testing.expectEqual(null, snapshot.find("cat\x00nope"));
+
+    // ---- slots and names ----
+    try testing.expectEqual(names, snapshot.names.count);
+    var live: usize = 0;
+    var with_children: usize = 0;
+    for (0..snapshot.slot_len) |id| {
+        const slot = snapshot.slots.get(id);
+        if (slot.set) |set| {
+            live += 1;
+            try testing.expectEqual(id, snapshot.find(set.name()).?);
+        } else {
+            try testing.expectEqual(null, slot.children);
+        }
+        with_children += @intFromBool(slot.children != null);
+    }
+    try testing.expectEqual(names, live);
+    try testing.expectEqual(parents.count(), with_children);
+    for (snapshot.slot_len..snapshot.slots.capacity()) |id| {
+        try testing.expectEqual(null, snapshot.slots.get(id).set);
+    }
+
+    var in_shards: usize = 0;
+    for (snapshot.names.shards) |maybe_shard| {
+        const shard = maybe_shard orelse continue;
+        try testing.expectEqual(true, shard.count != 0);
+        in_shards += shard.count;
+    }
+    try testing.expectEqual(names, in_shards);
+    try testing.expectEqual(true, snapshot.names.shards.len == 0 or std.math.isPowerOfTwo(snapshot.names.shards.len));
+
+    // ---- forward ----
+    for (model.docs, 0..) |doc, slot| {
+        const ids = snapshot.forward.get(docId(slot));
+        if (doc.exists == false) {
+            try testing.expectEqual(0, ids.len);
+            continue;
+        }
+        try testing.expectEqual(doc.mask.count(), ids.len);
+        var it = doc.mask.iterator(.{});
+        while (it.next()) |k| {
+            errdefer {
+                std.debug.print("doc {d}: {s} ({d}) isn't in", .{ docId(slot), u.keys[k], snapshot.find(u.keys[k]).? });
+                for (ids) |id| std.debug.print(" {d}={s}", .{ id, if (snapshot.slots.get(id).set) |x| x.name() else "(none)" });
+                std.debug.print(" gen={d}\n", .{snapshot.generation});
+            }
+            try testing.expectEqual(true, std.mem.indexOfScalar(u32, ids, snapshot.find(u.keys[k]).?) != null);
+        }
+    }
+    try testing.expectEqual(0, snapshot.forward.get(docId(doc_slots - 1) + 1).len);
+    try testing.expectEqual(0, snapshot.forward.get(std.math.maxInt(u32)).len);
+    try testing.expectEqual(postings, snapshot.forward.postings);
+
+    // ---- sorts ----
+    try testing.expectEqual(sort_fields.len, snapshot.sorts.len);
+    for (snapshot.sorts, 0..) |*sorted, field| {
+        var entries: std.ArrayList(SortEntry) = .empty;
+        for (model.docs, 0..) |doc, slot| {
+            const value = if (doc.exists) doc.values[field] else Sorted.missing;
+            try testing.expectEqual(@as(u64, @bitCast(value)), @as(u64, @bitCast(sorted.get(docId(slot)))));
+            if (Sorted.isMissing(value) == false) {
+                try entries.append(arena, .{ .value = value, .doc = docId(slot) });
+            }
+        }
+        std.mem.sortUnstable(SortEntry, entries.items, false, SortEntry.before);
+        try testing.expectEqual(entries.items.len, sorted.count);
+        try testing.expectEqual(true, Sorted.isMissing(sorted.get(std.math.maxInt(u32))));
+
+        var n: usize = 0;
+        for (sorted.leaves) |leaf| {
+            try testing.expectEqual(true, leaf.len != 0 and leaf.len <= Sorted.Leaf.capacity);
+            for (leaf.slice()) |doc| {
+                try testing.expectEqual(true, n < entries.items.len);
+                try testing.expectEqual(entries.items[n].doc, doc);
+                n += 1;
+            }
+        }
+        try testing.expectEqual(entries.items.len, n);
+    }
+}
+
+// Every slot id is either used or waiting to be reused.
+fn expectNoLostSlots(snapshot: *const Snapshot, state: *const Transition.State) !void {
+    try testing.expectEqual(snapshot.slot_len, snapshot.names.count + state.free.items.len);
+}
+
+const SortEntry = struct {
+    value: f64,
+    doc: u32,
+
+    // Without a value is last, by id. Descending is the exact reverse of
+    // ascending for the ones with a value.
+    fn before(desc: bool, a: SortEntry, b: SortEntry) bool {
+        const a_missing = Sorted.isMissing(a.value);
+        const b_missing = Sorted.isMissing(b.value);
+        if (a_missing != b_missing) return b_missing;
+        if (a_missing) return a.doc < b.doc;
+        if (a.value != b.value) return (a.value < b.value) != desc;
+        return (a.doc < b.doc) != desc;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Queries: random ones, checked against the model.
+// ---------------------------------------------------------------------------
+fn randomQuery(src: Source, u: *const Universe, arena: Allocator) !Query {
+    const names = Universe.facet_names;
+    const parents = [_][]const u8{ "", "", "a", "a/b", "f", "h", "h/i", "a/b/c", "nope" };
+
+    const clauses = try arena.alloc(Query.Clause, src.below(4));
+    for (clauses) |*clause| {
+        if (src.chance(5)) {
+            clause.* = .{ .name = "nope", .values = &.{"x"} };
+            continue;
+        }
+        const group = src.below(names.len);
+        const values = try arena.alloc([]const u8, src.below(4));
+        for (values) |*value| {
+            value.* = if (src.chance(8)) "zzz" else if (group == 2 and src.chance(30))
+                parents[2 + src.below(5)]
+            else
+                u.raws[u.pick(src, group)].value;
+        }
+        clause.* = .{ .name = names[group], .values = values };
+    }
+
+    const facets = try arena.alloc(Query.Facet, src.below(4));
+    for (facets) |*facet| {
+        const group = src.below(names.len);
+        facet.* = .{
+            .name = if (src.chance(4)) "nope" else names[group],
+            .parent = if (group == 2) parents[src.below(parents.len)] else if (src.chance(5)) "nope" else "",
+            .order = if (src.chance(50)) .name else .count,
+            .limit = if (src.chance(50)) 0 else src.below(6),
+            .min_count = src.below(3),
+            .disjunctive = src.chance(70),
+        };
+    }
+
+    return .{
+        .clauses = clauses,
+        .facets = facets,
+        .sort = switch (src.below(3)) {
+            0 => null,
+            1 => .{ .field = "price", .desc = src.chance(50) },
+            else => .{ .field = "rating", .desc = src.chance(50) },
+        },
+        .offset = if (src.chance(10)) src.below(400) else src.below(12),
+        .limit = if (src.chance(10)) 1000 else src.below(15),
+        .counting = switch (src.below(3)) {
+            0 => .auto,
+            1 => .forward,
+            else => .sets,
+        },
+        .sorting = switch (src.below(3)) {
+            0 => .auto,
+            1 => .walk,
+            else => .gather,
+        },
+    };
+}
+
+// Whether the document matches every clause, ignoring the ones for `without`.
+fn matchesClauses(u: *const Universe, doc: ModelDoc, clauses: []const Query.Clause, without: ?[]const u8) !bool {
+    if (doc.exists == false) return false;
+    var buf: [64]u8 = undefined;
+    for (clauses) |clause| {
+        if (without) |name| {
+            if (std.mem.eql(u8, name, clause.name)) continue;
+        }
+        var any = false;
+        for (clause.values) |value| {
+            const key = try std.fmt.bufPrint(&buf, "{s}\x00{s}", .{ clause.name, value });
+            const k = u.keyIndex(key) orelse continue;
+            any = any or doc.mask.isSet(k);
+        }
+        if (any == false) return false;
+    }
+    return true;
+}
+
+fn checkQuery(q: Query, result: *const Query.Result, model: *const Model, u: *const Universe) !void {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    // ---- documents ----
+    var matches: std.ArrayList(SortEntry) = .empty;
+    const field: ?usize = if (q.sort) |sort| (if (std.mem.eql(u8, sort.field, "price")) 0 else 1) else null;
+    for (model.docs, 0..) |doc, slot| {
+        if (try matchesClauses(u, doc, q.clauses, null)) {
+            // without a sort, it's by id
+            const value: f64 = if (field) |f| doc.values[f] else 0;
+            try matches.append(arena, .{ .doc = docId(slot), .value = value });
+        }
+    }
+    try testing.expectEqual(matches.items.len, result.total);
+
+    std.mem.sortUnstable(SortEntry, matches.items, if (q.sort) |sort| sort.desc else false, SortEntry.before);
+    const start = @min(q.offset, matches.items.len);
+    const end = @min(start + q.limit, matches.items.len);
+    try testing.expectEqual(end - start, result.docs.len);
+    for (matches.items[start..end], result.docs) |entry, doc| {
+        try testing.expectEqual(entry.doc, doc);
+    }
+
+    // ---- facets ----
+    const totals = model.keyCounts();
+    try testing.expectEqual(q.facets.len, result.facets.len);
+    var buf: [64]u8 = undefined;
+    for (q.facets, result.facets) |facet, panel| {
+        try testing.expectEqual(facet.name, panel.name);
+        try testing.expectEqual(facet.parent, panel.parent);
+
+        const parent = if (facet.parent.len == 0)
+            facet.name
+        else
+            try std.fmt.bufPrint(&buf, "{s}\x00{s}", .{ facet.name, facet.parent });
+
+        var values: std.ArrayList(Query.Value) = .empty;
+        // in key order, which is name order
+        for (u.keys, 0..) |key, k| {
+            if (totals[k] == 0 or std.mem.eql(u8, Transition.parentKey(key, sep), parent) == false) continue;
+
+            var count: u32 = 0;
+            for (model.docs) |doc| {
+                if (doc.mask.isSet(k) and try matchesClauses(u, doc, q.clauses, if (facet.disjunctive) facet.name else null)) {
+                    count += 1;
+                }
+            }
+            if (count < facet.min_count) continue;
+
+            var has_children = false;
+            for (u.keys, 0..) |other, o| {
+                if (totals[o] != 0 and std.mem.eql(u8, Transition.parentKey(other, sep), key)) has_children = true;
+            }
+            try values.append(arena, .{
+                .value = key[std.mem.indexOfScalar(u8, key, 0).? + 1 ..],
+                .count = count,
+                .has_children = has_children,
+            });
+        }
+        if (facet.order == .count) {
+            // stable: equal counts stay in name order
+            std.mem.sort(Query.Value, values.items, {}, struct {
+                fn lessThan(_: void, a: Query.Value, b: Query.Value) bool {
+                    return a.count > b.count;
+                }
+            }.lessThan);
+        }
+        const len = if (facet.limit == 0) values.items.len else @min(facet.limit, values.items.len);
+
+        try testing.expectEqual(len, panel.values.len);
+        for (values.items[0..len], panel.values) |want, got| {
+            try testing.expectEqual(want.value, got.value);
+            try testing.expectEqual(want.count, got.count);
+            try testing.expectEqual(want.has_children, got.has_children);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The indexes without storage: a model, the current Snapshot and what's
+// needed to build the next one.
+// ---------------------------------------------------------------------------
+const Harness = struct {
+    allocator: Allocator,
+    u: *const Universe,
+    schema: Snapshot.Schema,
+    state: Transition.State,
+    current: Snapshot.Current,
+    model: Model,
+
+    // In place: snapshots point to state.
+    fn init(self: *Harness, allocator: Allocator, u: *const Universe) !void {
+        self.* = .{
+            .u = u,
+            .model = .{},
+            .allocator = allocator,
+            .current = undefined,
+            .state = .init(allocator),
+            .schema = .{ .hierarchy_sep = sep, .sort_fields = &sort_fields },
+        };
+        errdefer self.state.deinit();
+        self.current = .init(try Snapshot.initEmpty(&self.state.pool, &self.schema));
+    }
+
+    fn deinit(self: *Harness) void {
+        self.current.get().destroy();
+        self.state.deinit();
+    }
+
+    fn toDoc(self: *const Harness, arena: Allocator, doc: *const ModelDoc) !?Transition.Doc {
+        if (doc.exists == false) return null;
+        const keys = try arena.alloc([]const u8, doc.mask.count());
+        var it = doc.mask.iterator(.{});
+        var n: usize = 0;
+        while (it.next()) |k| : (n += 1) {
+            keys[n] = self.u.keys[k];
+        }
+        return .{ .keys = keys, .values = &doc.values };
+    }
+
+    const Outcome = enum { commit, abort };
+
+    // Builds the next generation. The model only changes if it's committed.
+    fn apply(self: *Harness, changes: []const Change, outcome: Outcome) !void {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+
+        var transition: Transition = try .init(self.allocator, &self.schema, &self.state, self.current.get());
+        defer transition.deinit();
+
+        const none: ModelDoc = .{};
+        for (changes) |change| {
+            const was = try self.toDoc(arena.allocator(), &self.model.docs[change.slot]);
+            const now = try self.toDoc(arena.allocator(), if (change.now) |*doc| doc else &none);
+            try transition.change(docId(change.slot), was, now);
+        }
+        if (transition.isEmpty()) {
+            return;
+        }
+        try transition.finish();
+        if (outcome == .abort) {
+            return;
+        }
+        self.current.publish(transition.commit());
+        for (changes) |change| {
+            self.model.docs[change.slot] = change.now orelse .{};
+        }
+    }
+
+    fn query(self: *Harness, allocator: Allocator, q: Query) !Query.Result {
+        const snapshot = self.current.acquire();
+        errdefer snapshot.release();
+        return q.run(allocator, snapshot, &self.schema);
+    }
+};
+
+const Held = struct {
+    snapshot: *Snapshot,
+    model: Model,
+};
+
+// The heart of it: random batches of changes (committed, aborted, or failed
+// by running out of memory at a random point), each followed by a full check
+// of the snapshot and by random queries. Old generations are held on to,
+// and checked again later, while newer ones are built.
+fn runModel(src: Source, steps: usize) !void {
+    var u: Universe = try .init(testing.allocator);
+    defer u.deinit();
+
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    const never = std.math.maxInt(usize);
+
+    var harness: Harness = undefined;
+    try harness.init(failing.allocator(), &u);
+    defer harness.deinit();
+
+    var held: std.ArrayList(Held) = .empty;
+    defer {
+        for (held.items) |h| h.snapshot.release();
+        held.deinit(testing.allocator);
+    }
+
+    var buf: [doc_slots]Change = undefined;
+    for (0..steps) |_| {
+        const changes = randomChanges(src, &u, &harness.model, &buf);
+        const generation = harness.current.get().generation;
+
+        const kind = src.below(100);
+        if (kind < 10) {
+            try harness.apply(changes, .abort);
+            try testing.expectEqual(generation, harness.current.get().generation);
+        } else if (kind < 30) {
+            failing.fail_index = failing.alloc_index + src.below(80);
+            defer failing.fail_index = never;
+            harness.apply(changes, .commit) catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expectEqual(generation, harness.current.get().generation);
+            };
+        } else {
+            try harness.apply(changes, .commit);
+        }
+        try verify(harness.current.get(), &harness.model, &u);
+        try expectNoLostSlots(harness.current.get(), &harness.state);
+
+        for (0..3) |_| {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const q = try randomQuery(src, &u, arena.allocator());
+
+            if (src.chance(15)) {
+                failing.fail_index = failing.alloc_index + src.below(12);
+                defer failing.fail_index = never;
+                var result = harness.query(failing.allocator(), q) catch |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    continue;
+                };
+                result.deinit();
+                continue;
+            }
+
+            var result = try harness.query(testing.allocator, q);
+            defer result.deinit();
+            try checkQuery(q, &result, &harness.model, &u);
+        }
+
+        // old generations stay exactly as they were
+        if (src.chance(25)) {
+            try held.append(testing.allocator, .{ .snapshot = harness.current.acquire(), .model = harness.model });
+        }
+        if (held.items.len != 0 and (held.items.len > 4 or src.chance(20))) {
+            const h = held.swapRemove(src.below(@intCast(held.items.len)));
+            defer h.snapshot.release();
+            try verify(h.snapshot, &h.model, &u);
+        }
+    }
+}
+
+// More seeds: TEST_SEEDS=5000 zig build test -Doptimize=ReleaseSafe
+test "model: random seeds" {
+    const seeds = if (std.testing.environ.getPosix("TEST_SEEDS")) |v| try std.fmt.parseInt(u32, v, 10) else 40;
+    var prng: std.Random.DefaultPrng = .init(0);
+    for (0..seeds) |seed| {
+        errdefer std.debug.print("seed: {d}\n", .{seed});
+        prng.seed(seed);
+        try runModel(.{ .random = prng.random() }, 50);
+    }
+}
+
+fn fuzzModel(_: void, smith: *std.testing.Smith) !void {
+    const src: Source = .{ .smith = smith };
+    try runModel(src, 1 + src.below(30));
+}
+
+test "model: fuzz" {
+    try std.testing.fuzz({}, fuzzModel, .{});
+}
+
+// ---------------------------------------------------------------------------
+// Queries while generations are being replaced.
+// ---------------------------------------------------------------------------
+const Reader = struct {
+    harness: *Harness,
+    stop: *std.atomic.Value(bool),
+    queries: std.atomic.Value(usize) = .init(0),
+    failed: bool = false,
+
+    fn run(self: *Reader) void {
+        self.loop() catch {
+            self.failed = true;
+        };
+    }
+
+    fn loop(self: *Reader) !void {
+        while (self.stop.load(.acquire) == false) : (_ = self.queries.fetchAdd(1, .monotonic)) {
+            var result = try self.harness.query(testing.allocator, .{
+                .facets = &.{.{ .name = "store" }},
+                .sort = .{ .field = "price" },
+                .limit = 20,
+            });
+            defer result.deinit();
+
+            // Every document has exactly one store. This only holds if the
+            // sets and the total are from the same generation.
+            var sum: u64 = 0;
+            for (result.facets[0].values) |value| {
+                const key_buf = try std.fmt.allocPrint(testing.allocator, "store\x00{s}", .{value.value});
+                defer testing.allocator.free(key_buf);
+                try testing.expectEqual(value.count, result.snapshot.get(key_buf).?.count);
+                sum += value.count;
+            }
+            try testing.expectEqual(result.total, sum);
+
+            const prices = &result.snapshot.sorts[0];
+            for (result.docs[0..result.docs.len -| 1], result.docs[@min(1, result.docs.len)..]) |a, b| {
+                try testing.expectEqual(true, SortEntry.before(false, .{ .value = prices.get(a), .doc = a }, .{ .value = prices.get(b), .doc = b }));
+            }
+
+            var filtered = try self.harness.query(testing.allocator, .{
+                .clauses = &.{.{ .name = "store", .values = &.{ "us", "sg" } }},
+                .facets = &.{.{ .name = "store", .disjunctive = false }},
+                .counting = .forward,
+            });
+            defer filtered.deinit();
+            sum = 0;
+            for (filtered.facets[0].values) |value| sum += value.count;
+            try testing.expectEqual(filtered.total, sum);
+        }
+    }
+};
+
+test "concurrent queries and updates" {
+    var u: Universe = try .init(testing.allocator);
+    defer u.deinit();
+
+    var harness: Harness = undefined;
+    try harness.init(testing.allocator, &u);
+    defer harness.deinit();
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var readers: [4]Reader = @splat(.{ .harness = &harness, .stop = &stop });
+    var threads: [readers.len]std.Thread = undefined;
+    for (&threads, &readers) |*thread, *reader| {
+        thread.* = try std.Thread.spawn(.{}, Reader.run, .{reader});
+    }
+
+    var prng: std.Random.DefaultPrng = .init(99);
+    const src: Source = .{ .random = prng.random() };
+    var buf: [doc_slots]Change = undefined;
+    var generations: usize = 0;
+    // until every reader ran plenty of queries, against plenty of
+    // generations
+    while (true) : (generations += 1) {
+        harness.apply(randomChanges(src, &u, &harness.model, &buf), .commit) catch |err| {
+            stop.store(true, .release);
+            for (threads) |thread| thread.join();
+            return err;
+        };
+        if (generations < 400) continue;
+        for (&readers) |*reader| {
+            if (reader.queries.load(.monotonic) < 200 and reader.failed == false) break;
+        } else break;
+    }
+
+    stop.store(true, .release);
+    for (threads) |thread| thread.join();
+    for (readers) |reader| {
+        try testing.expectEqual(false, reader.failed);
+    }
+    try verify(harness.current.get(), &harness.model, &u);
+}
+
+// ---------------------------------------------------------------------------
+// Through the Database: storage, pending changes, reloading from disk.
+// ---------------------------------------------------------------------------
+const TestDb = struct {
+    tmp: std.testing.TmpDir,
+    path: [:0]u8,
+    db: *fdb.Database,
+
+    const config_sort_fields = sort_fields;
+
+    fn init() !TestDb {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path}, 0);
+        errdefer testing.allocator.free(path);
+        return .{ .tmp = tmp, .path = path, .db = try open(path) };
+    }
+
+    fn open(path: [:0]const u8) !*fdb.Database {
+        return fdb.Database.init(std.testing.io, testing.allocator, .{
+            .db_path = path,
+            .hierarchy_sep = sep,
+            .sort_fields = &sort_fields,
+        });
+    }
+
+    fn reopen(self: *TestDb) !void {
+        self.db.deinit();
+        self.db = try open(self.path);
+    }
+
+    fn deinit(self: *TestDb) void {
+        self.db.deinit();
+        testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    // "name:value" pairs
+    fn insert(self: *TestDb, id: u32, facets: []const []const u8) !void {
+        var list: [16]fdb.Facet = undefined;
+        for (facets, list[0..facets.len]) |facet, *f| {
+            const colon = std.mem.indexOfScalar(u8, facet, ':').?;
+            f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
+        }
+        try self.db.insertDocument(id, .{ .len = @intCast(facets.len), .ptr = &list });
+    }
+};
+
+fn toFacet(name: []const u8, value: []const u8) fdb.Facet {
+    return .{
+        .name = .{ .len = @intCast(name.len), .ptr = name.ptr },
+        .value = .{ .len = @intCast(value.len), .ptr = value.ptr },
+    };
+}
+
+fn insertModelDoc(db: *fdb.Database, src: Source, u: *const Universe, id: u32, doc: *const ModelDoc) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var facets: std.ArrayList(fdb.Facet) = .empty;
+    for (doc.raws[0..doc.raw_len]) |r| {
+        const raw = u.raws[r];
+        var value = raw.value;
+        if (src.chance(20)) {
+            // empty segments are skipped: /a//b/ is a/b
+            const doubled = try std.mem.replaceOwned(u8, arena.allocator(), value, "/", "//");
+            value = try std.fmt.allocPrint(arena.allocator(), "/{s}/", .{doubled});
+        }
+        try facets.append(arena.allocator(), toFacet(raw.name, value));
+    }
+    for (doc.values, sort_fields) |value, name| {
+        if (Sorted.isMissing(value) == false) {
+            const text = try std.fmt.allocPrint(arena.allocator(), "{d}", .{value});
+            try facets.append(arena.allocator(), toFacet(name, text));
+        }
+    }
+    try db.insertDocument(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
+}
+
+test "database: random updates and reloads against a model" {
+    var u: Universe = try .init(testing.allocator);
+    defer u.deinit();
+
+    var t: TestDb = try .init();
+    defer t.deinit();
+
+    var prng: std.Random.DefaultPrng = .init(7);
+    const src: Source = .{ .random = prng.random() };
+
+    var model: Model = .{};
+    var buf: [doc_slots]Change = undefined;
+    for (0..40) |step| {
+        for (randomChanges(src, &u, &model, &buf)) |change| {
+            if (change.now) |*doc| {
+                try insertModelDoc(t.db, src, &u, docId(change.slot), doc);
+            } else {
+                try t.db.deleteDocument(docId(change.slot));
+            }
+            model.docs[change.slot] = change.now orelse .{};
+        }
+
+        // nothing is visible until update
+        if (step % 3 != 0) {
+            try t.db.update();
+        } else if (step % 2 == 0) {
+            // what's pending survives a restart
+            try t.reopen();
+            try t.db.update();
+        } else {
+            try t.db.update();
+            try t.reopen();
+        }
+        try verify(t.db.current.get(), &model, &u);
+        try expectNoLostSlots(t.db.current.get(), &t.db.builder.state);
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        for (0..5) |_| {
+            const q = try randomQuery(src, &u, arena.allocator());
+            var result = try t.db.query(testing.allocator, q);
+            defer result.deinit();
+            try checkQuery(q, &result, &model, &u);
+        }
+    }
+}
+
+fn expectValues(expected: []const struct { []const u8, u32 }, panel: Query.Panel) !void {
+    errdefer for (panel.values) |value| {
+        std.debug.print("  {s} => {d}\n", .{ value.value, value.count });
+    };
+    try testing.expectEqual(expected.len, panel.values.len);
+    for (expected, panel.values) |want, got| {
+        try testing.expectEqual(want[0], got.value);
+        try testing.expectEqual(want[1], got.count);
+    }
+}
+
+test "database: a store" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const db = t.db;
+
+    // A product is only in the stores it can be sold in.
+    try t.insert(1, &.{ "store:us", "store:sg", "category:tea/green", "brand:acme", "price:12.5", "rating:4" });
+    try t.insert(2, &.{ "store:us", "store:sg", "category:tea/black", "brand:acme", "price:8", "rating:5" });
+    try t.insert(3, &.{ "store:us", "category:tea/green", "brand:zen", "price:30" });
+    try t.insert(4, &.{ "store:us", "store:sg", "category:coffee", "brand:zen", "price:8", "rating:3" });
+    try t.insert(5, &.{ "store:us", "category:candy/gum", "brand:pop", "price:1.25", "rating:2" });
+
+    {
+        // nothing until update
+        var result = try db.query(testing.allocator, .{});
+        defer result.deinit();
+        try testing.expectEqual(0, result.total);
+    }
+    try db.update();
+
+    {
+        // every document, cheapest first
+        var result = try db.query(testing.allocator, .{ .sort = .{ .field = "price" }, .limit = 10 });
+        defer result.deinit();
+        try testing.expectEqual(5, result.total);
+        try testing.expectEqualSlices(u32, &.{ 5, 2, 4, 1, 3 }, result.docs);
+    }
+
+    {
+        // Singapore's tea, best rated first, with what the sidebar needs
+        var result = try db.query(testing.allocator, .{
+            .clauses = &.{
+                .{ .name = "store", .values = &.{"sg"} },
+                .{ .name = "category", .values = &.{"tea"} },
+            },
+            .facets = &.{
+                .{ .name = "category" },
+                .{ .name = "category", .parent = "tea" },
+                .{ .name = "brand", .order = .count },
+            },
+            .sort = .{ .field = "rating", .desc = true },
+            .limit = 10,
+        });
+        defer result.deinit();
+        try testing.expectEqual(2, result.total);
+        try testing.expectEqualSlices(u32, &.{ 2, 1 }, result.docs);
+
+        // the category clause doesn't apply to the category facet: the
+        // other categories are still offered
+        try expectValues(&.{ .{ "coffee", 1 }, .{ "tea", 2 } }, result.facets[0]);
+        try testing.expectEqual(true, result.facets[0].values[1].has_children);
+        try expectValues(&.{ .{ "tea/black", 1 }, .{ "tea/green", 1 } }, result.facets[1]);
+        try expectValues(&.{.{ "acme", 2 }}, result.facets[2]);
+    }
+
+    {
+        // multi-select: acme is picked, zen shows what it'd add
+        var result = try db.query(testing.allocator, .{
+            .clauses = &.{
+                .{ .name = "store", .values = &.{"us"} },
+                .{ .name = "brand", .values = &.{"acme"} },
+            },
+            .facets = &.{
+                .{ .name = "brand" },
+                .{ .name = "brand", .disjunctive = false },
+                .{ .name = "category", .min_count = 0 },
+            },
+        });
+        defer result.deinit();
+        try testing.expectEqual(2, result.total);
+        try testing.expectEqual(0, result.docs.len);
+        try expectValues(&.{ .{ "acme", 2 }, .{ "pop", 1 }, .{ "zen", 2 } }, result.facets[0]);
+        try expectValues(&.{.{ "acme", 2 }}, result.facets[1]);
+        try expectValues(&.{ .{ "candy", 0 }, .{ "coffee", 0 }, .{ "tea", 2 } }, result.facets[2]);
+    }
+
+    // gum can't be sold anymore, and zen's coffee is now tea
+    try db.deleteDocument(5);
+    try t.insert(4, &.{ "store:us", "store:sg", "category:tea/green", "brand:zen", "price:9" });
+    var before = try db.query(testing.allocator, .{ .facets = &.{.{ .name = "category" }} });
+    defer before.deinit();
+    try db.update();
+
+    {
+        var result = try db.query(testing.allocator, .{
+            .facets = &.{ .{ .name = "category" }, .{ .name = "brand" } },
+            .sort = .{ .field = "rating" },
+            .limit = 10,
+        });
+        defer result.deinit();
+        try testing.expectEqual(4, result.total);
+        // 3 and 4 don't have a rating
+        try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, result.docs);
+        try expectValues(&.{.{ "tea", 4 }}, result.facets[0]);
+        try expectValues(&.{ .{ "acme", 2 }, .{ "zen", 2 } }, result.facets[1]);
+        try testing.expectEqual(true, result.generation > before.generation);
+    }
+
+    // a result is of its generation, whatever happens after
+    try testing.expectEqual(5, before.total);
+    try expectValues(&.{ .{ "candy", 1 }, .{ "coffee", 1 }, .{ "tea", 3 } }, before.facets[0]);
+
+    {
+        var it = try db.children("category", "tea");
+        defer it.deinit();
+        const black = it.next().?;
+        try testing.expectEqual("tea/black", black.value);
+        try testing.expectEqual(1, black.count);
+        try testing.expectEqual("tea/green", it.next().?.value);
+        try testing.expectEqual(null, it.next());
+    }
+
+    try testing.expectError(error.UnknownSortField, db.query(testing.allocator, .{ .sort = .{ .field = "brand" } }));
+    try testing.expectError(error.InvalidSortValue, t.insert(9, &.{ "store:us", "price:cheap" }));
+}

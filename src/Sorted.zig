@@ -31,7 +31,7 @@ pub const Change = struct {
     value: f64, // == missing (NaN) it is removed
 };
 
-fn isMissing(value: f64) bool {
+pub fn isMissing(value: f64) bool {
     return value != value;
 }
 

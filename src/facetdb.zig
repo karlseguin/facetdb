@@ -29,4 +29,5 @@ pub const Facets = extern struct {
 test {
     _ = @import("testing.zig");
     _ = @import("Set.zig");
+    _ = @import("tests.zig");
 }

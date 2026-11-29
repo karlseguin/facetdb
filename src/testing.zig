@@ -1,10 +1,12 @@
 const std = @import("std");
 
 pub const allocator = std.testing.allocator;
+pub const expectError = std.testing.expectError;
 pub const expectEqualSlices = std.testing.expectEqualSlices;
 
-// we wrap roaring's allocation so we can track them
-var roaring_live: usize = 0;
+// we wrap roaring's allocation so we can track them (atomically: some tests
+// query from several threads)
+var roaring_live: std.atomic.Value(usize) = .init(0);
 var roaring_hooked: bool = false;
 var roaring_recorded: usize = 0;
 
@@ -12,17 +14,17 @@ test "tests:beforeAll" {
     const Wrap = struct {
         fn malloc(n: usize) callconv(.c) ?*anyopaque {
             const ptr = std.c.malloc(n);
-            if (ptr != null) roaring_live += 1;
+            if (ptr != null) _ = roaring_live.fetchAdd(1, .monotonic);
             return ptr;
         }
         fn calloc(n: usize, size: usize) callconv(.c) ?*anyopaque {
             const ptr = std.c.calloc(n, size);
-            if (ptr != null) roaring_live += 1;
+            if (ptr != null) _ = roaring_live.fetchAdd(1, .monotonic);
             return ptr;
         }
         fn realloc(old: ?*anyopaque, n: usize) callconv(.c) ?*anyopaque {
             const ptr = std.c.realloc(old, n);
-            if (old == null and ptr != null) roaring_live += 1;
+            if (old == null and ptr != null) _ = roaring_live.fetchAdd(1, .monotonic);
             return ptr;
         }
         fn alignedMalloc(alignment: usize, n: usize) callconv(.c) ?*anyopaque {
@@ -30,12 +32,12 @@ test "tests:beforeAll" {
             if (std.c.posix_memalign(&ptr, alignment, n) != 0) {
                 return null;
             }
-            roaring_live += 1;
+            _ = roaring_live.fetchAdd(1, .monotonic);
             return ptr;
         }
         fn free(ptr: ?*anyopaque) callconv(.c) void {
             if (ptr != null) {
-                roaring_live -= 1;
+                _ = roaring_live.fetchSub(1, .monotonic);
             }
             std.c.free(ptr);
         }
@@ -52,11 +54,11 @@ test "tests:beforeAll" {
 }
 
 test "tests:beforeEach" {
-    roaring_recorded = roaring_live;
+    roaring_recorded = roaring_live.load(.monotonic);
 }
 
 test "tests:afterEach" {
-    try std.testing.expectEqual(roaring_recorded, roaring_live);
+    try std.testing.expectEqual(roaring_recorded, roaring_live.load(.monotonic));
 }
 
 pub fn expectEqual(expected: anytype, actual: anytype) !void {

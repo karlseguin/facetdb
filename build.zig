@@ -9,9 +9,9 @@ pub fn build(b: *std.Build) !void {
     const roaring_c = blk: {
         const croaring = b.dependency("croaring", .{});
         const roaring_c = b.addTranslateC(.{
-            .root_source_file = croaring.path("include/roaring/roaring.h"),
             .target = target,
             .optimize = optimize,
+            .root_source_file = croaring.path("include/roaring/roaring.h"),
         });
         roaring_c.addIncludePath(croaring.path("include"));
         roaring_c.defineCMacro("ROARING_DISABLE_X64", "1");
@@ -22,9 +22,9 @@ pub fn build(b: *std.Build) !void {
     const tidesdb_c = blk: {
         const tidesdb = b.dependency("tidesdb", .{});
         break :blk b.addTranslateC(.{
-            .root_source_file = tidesdb.path("include/db.h"),
             .target = target,
             .optimize = optimize,
+            .root_source_file = tidesdb.path("include/db.h"),
         });
     };
 
@@ -79,16 +79,21 @@ pub fn build(b: *std.Build) !void {
     }
 
     {
+        // zig build test --fuzz -Dfuzz
+        // -- fuzz needs llvm and the default test runner
+        const fuzz = b.option(bool, "fuzz", "Build the tests for zig build test --fuzz") orelse false;
+
         const test_step = b.step("test", "Run unit tests");
         {
             const tests = b.addTest(.{
                 .name = "test-tiny",
-                .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+                .test_runner = if (fuzz) null else .{ .path = b.path("test_runner.zig"), .mode = .simple },
+                .use_llvm = if (fuzz) true else null,
                 .root_module = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, true),
             });
             test_step.dependOn(&b.addRunArtifact(tests).step);
         }
-        {
+        if (!fuzz) {
             const tests = b.addTest(.{
                 .name = "test",
                 .root_module = mod,

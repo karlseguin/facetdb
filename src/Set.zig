@@ -514,7 +514,7 @@ test "Set: operations against sorted slices" {
     }
 }
 
-fn expectSet(set: *const Set, expected: []const u32) !void {
+pub fn expectSet(set: *const Set, expected: []const u32) !void {
     try testing.expectEqual(expected.len, set.count);
     try testing.expectEqual(expected.len == 0, set.isEmpty());
     const kind: Set.Kind = if (expected.len <= tuning.small_set_max) .array else .roaring;

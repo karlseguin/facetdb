@@ -22,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.minimal.environ,
     });
     defer std.testing.io_instance.deinit();
+    std.testing.environ = init.minimal.environ;
 
     const io = std.testing.io;
 
@@ -327,4 +328,20 @@ fn isBeforeEach(t: std.lang.TestFn) bool {
 
 fn isAfterEach(t: std.builtin.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:afterEach");
+}
+
+// Fuzzing (zig build test --fuzz -Dfuzz) uses the built-in test runner, but
+// the unit tests still call std.testing.fuzz, which requires root.fuzz. So We
+// provide a stub.
+pub fn fuzz(
+    context: anytype,
+    comptime testOne: fn (context: @TypeOf(context), *std.testing.Smith) anyerror!void,
+    options: std.testing.FuzzInputOptions,
+) anyerror!void {
+    for (options.corpus) |input| {
+        var smith: std.testing.Smith = .{ .in = input };
+        try testOne(context, &smith);
+    }
+    var smith: std.testing.Smith = .{ .in = "" };
+    try testOne(context, &smith);
 }

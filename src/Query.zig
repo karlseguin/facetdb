@@ -53,7 +53,7 @@ pub const Sort = struct {
 pub const Counting = enum {
     auto,
     forward, // one pass over the matching documents, using the forward index
-    sets,    // intersect each value's set with the matching documents
+    sets, // intersect each value's set with the matching documents
 };
 
 pub const Sorting = enum {
