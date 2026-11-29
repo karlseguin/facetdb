@@ -1,33 +1,38 @@
 const std = @import("std");
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const use_llvm = optimize != .debug;
 
-    const croaring = b.dependency("croaring", .{});
-    const roaring_c = b.addTranslateC(.{
-        .root_source_file = croaring.path("include/roaring/roaring.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    roaring_c.addIncludePath(croaring.path("include"));
-    roaring_c.defineCMacro("ROARING_DISABLE_X64", "1");
-    roaring_c.defineCMacro("CROARING_ATOMIC_IMPL", "1"); // CROARING_ATOMIC_IMPL_NONE
+    const roaring_c = blk: {
+        const croaring = b.dependency("croaring", .{});
+        const roaring_c = b.addTranslateC(.{
+            .root_source_file = croaring.path("include/roaring/roaring.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        roaring_c.addIncludePath(croaring.path("include"));
+        roaring_c.defineCMacro("ROARING_DISABLE_X64", "1");
+        roaring_c.defineCMacro("CROARING_ATOMIC_IMPL", "1"); // CROARING_ATOMIC_IMPL_NONE
+        break :blk roaring_c;
+    };
 
-    const tidesdb = b.dependency("tidesdb", .{});
-    const tidesdb_c = b.addTranslateC(.{
-        .root_source_file = tidesdb.path("include/db.h"),
-        .target = target,
-        .optimize = optimize,
-    });
+    const tidesdb_c = blk: {
+        const tidesdb = b.dependency("tidesdb", .{});
+        break :blk b.addTranslateC(.{
+            .root_source_file = tidesdb.path("include/db.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+    };
 
     const c_lib = cLibrary(b, target, optimize);
     const roaring_mod = roaring_c.createModule();
     const tidesdb_mod = tidesdb_c.createModule();
-    const mod = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib);
-    b.modules.put(b.graph.arena, "facetdb", mod) catch @panic("OOM");
+    const mod = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, false);
+    try b.modules.put(b.graph.arena, "facetdb", mod);
 
     const exe = b.addExecutable(.{
         .name = "facetdb",
@@ -64,39 +69,61 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(import_exe);
 
-    const import_step = b.step("import", "Import documents from stdin (see scripts/off/export.mjs)");
-    const import_cmd = b.addRunArtifact(import_exe);
-    import_cmd.stdio = .inherit;
-    import_step.dependOn(&import_cmd.step);
-    import_cmd.step.dependOn(b.getInstallStep());
-    import_cmd.addPassthruArgs();
+    {
+        const import_step = b.step("import", "Import documents from stdin (see scripts/off/export.mjs)");
+        const import_cmd = b.addRunArtifact(import_exe);
+        import_cmd.stdio = .inherit;
+        import_step.dependOn(&import_cmd.step);
+        import_cmd.step.dependOn(b.getInstallStep());
+        import_cmd.addPassthruArgs();
+    }
 
-    const bench_exe = b.addExecutable(.{
-        .name = "facetdb-bench",
-        .use_llvm = use_llvm,
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .root_source_file = b.path("src/cmd/bench.zig"),
-            .imports = &.{
-                .{ .name = "facetdb", .module = mod },
-            },
-        }),
-    });
-    b.installArtifact(bench_exe);
+    {
+        const bench_exe = b.addExecutable(.{
+            .name = "facetdb-bench",
+            .use_llvm = use_llvm,
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .root_source_file = b.path("src/cmd/bench.zig"),
+                .imports = &.{
+                    .{ .name = "facetdb", .module = mod },
+                },
+            }),
+        });
+        b.installArtifact(bench_exe);
 
-    const bench_step = b.step("bench", "Benchmark queries against test-db");
-    const bench_cmd = b.addRunArtifact(bench_exe);
-    bench_cmd.stdio = .inherit;
-    bench_step.dependOn(&bench_cmd.step);
-    bench_cmd.step.dependOn(b.getInstallStep());
-    bench_cmd.addPassthruArgs();
+        const bench_step = b.step("bench", "Benchmark queries against test-db");
+        const bench_cmd = b.addRunArtifact(bench_exe);
+        bench_cmd.stdio = .inherit;
+        bench_step.dependOn(&bench_cmd.step);
+        bench_cmd.step.dependOn(b.getInstallStep());
+        bench_cmd.addPassthruArgs();
+    }
 
-    const tests = b.addTest(.{ .root_module = mod });
-    const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    {
+        const test_step = b.step("test", "Run unit tests");
+        {
+            const tests = b.addTest(.{
+                .name = "test-tiny",
+                .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+                .root_module = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, true),
+            });
+            test_step.dependOn(&b.addRunArtifact(tests).step);
+        }
+        {
+            const tests = b.addTest(.{
+                .name = "test",
+                .root_module = mod,
+                .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+            });
+            test_step.dependOn(&b.addRunArtifact(tests).step);
+        }
+    }
 }
 
+// tiny shrinks every page/leaf/chunk size (see src/tuning.zig) so that tests
+// exercise the code that splits and shares them.
 fn facetModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -104,7 +131,11 @@ fn facetModule(
     roaring_c: *std.Build.Module,
     tidesdb_c: *std.Build.Module,
     c_lib: *std.Build.Step.Compile,
+    tiny: bool,
 ) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(bool, "tiny", tiny);
+
     const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -121,15 +152,14 @@ fn facetModule(
     // allow @import("facetdb")
     mod.addImport("facetdb", mod);
 
+    mod.addOptions("build_options", options);
     return mod;
 }
 
-// CRoaring, tidesdb and lz4 as one static library. It's separate from the
-// facetdb module so that it's only built once, however many modules link it,
-// and so that `zig build test --fuzz` doesn't instrument it.
+// CRoaring, tidesdb and lz4 as one static library.
 fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
-    const croaring = b.dependency("croaring", .{});
     const lz4 = b.dependency("lz4", .{});
+    const croaring = b.dependency("croaring", .{});
     const tidesdb = b.dependency("tidesdb", .{});
 
     const c_mod = b.createModule(.{
@@ -140,8 +170,8 @@ fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     });
 
     // CRoaring
-    c_mod.addIncludePath(croaring.path("include"));
     c_mod.addIncludePath(croaring.path("src"));
+    c_mod.addIncludePath(croaring.path("include"));
     c_mod.addCSourceFiles(.{
         .root = croaring.path("src"),
         .files = &.{
@@ -178,8 +208,8 @@ fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     });
 
     // tidesdb. Only lz4 compression is enabled (no zstd or snappy).
-    c_mod.addIncludePath(tidesdb.path("include"));
     c_mod.addIncludePath(tidesdb.path("src"));
+    c_mod.addIncludePath(tidesdb.path("include"));
     c_mod.addIncludePath(tidesdb.path("external"));
     // after tidesdb's external/ so tidesdb gets its own (newer) xxhash.h,
     // not the older copy that sits next to lz4.h.
