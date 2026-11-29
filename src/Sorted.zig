@@ -12,7 +12,7 @@ leaves: []const *const Leaf = &.{},
 count: u32 = 0, // Documents that have a value
 
 pub const missing = std.math.nan(f64);
-pub const Values = paged.Paged(f64, tuning.value_page_bits, missing);
+const Values = paged.Paged(f64, tuning.value_page_bits, missing);
 
 pub const Leaf = extern struct {
     len: u32,

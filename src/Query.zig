@@ -43,7 +43,7 @@ pub const Facet = struct {
     };
 };
 
-pub const Sort = struct {
+const Sort = struct {
     // A Config.sort_fields
     field: []const u8,
     // Regardless of order, documents

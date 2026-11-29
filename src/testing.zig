@@ -7,7 +7,6 @@ pub const expectEqualSlices = std.testing.expectEqualSlices;
 // we wrap roaring's allocation so we can track them (atomically: some tests
 // query from several threads)
 var roaring_live: std.atomic.Value(usize) = .init(0);
-var roaring_hooked: bool = false;
 var roaring_recorded: usize = 0;
 
 test "tests:beforeAll" {

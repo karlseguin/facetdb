@@ -20,7 +20,7 @@ pub const Set = extern struct {
     _pad: u8 = 0,
     roaring: ?*c.roaring_bitmap_t,
 
-    pub const Kind = enum(u8) {
+    const Kind = enum(u8) {
         array,
         roaring,
     };
@@ -341,7 +341,7 @@ pub const Set = extern struct {
     }
 
     // Removes duplicates from sorted docs, returns the new length.
-    pub fn dedupe(docs: []u32) usize {
+    fn dedupe(docs: []u32) usize {
         if (docs.len == 0) {
             return 0;
         }

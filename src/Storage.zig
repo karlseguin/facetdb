@@ -9,7 +9,7 @@ const Transition = @import("Transition.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const CIterator = *c.tidesdb_iter_t;
+const CIterator = *c.tidesdb_iter_t;
 
 const meta_pending_key = "p";
 
@@ -208,7 +208,7 @@ fn getOrCreateColumnFamily(db: *c.tidesdb_t, name: [:0]const u8) !*c.tidesdb_col
     return c.tidesdb_get_column_family(db, name) orelse return error.StorageColumnFamily;
 }
 
-pub const Error = error{
+const Error = error{
     StorageInvalidArgs,
     StorageLocked,
     StorageMemory,
@@ -247,7 +247,7 @@ pub const Iterator = struct {
         c.tidesdb_txn_free(self.txn);
     }
 
-    pub fn hasEntries(self: *Iterator) bool {
+    fn hasEntries(self: *Iterator) bool {
         return c.tidesdb_iter_valid(self.it) == 1;
     }
 

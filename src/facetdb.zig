@@ -9,10 +9,6 @@ pub const Database = @import("Database.zig");
 pub const Snapshot = @import("Snapshot.zig");
 pub const Transition = @import("Transition.zig");
 
-pub const IS_DEBUG = @import("builtin").mode == .debug;
-
-const Allocator = std.mem.Allocator;
-
 pub const String = extern struct {
     len: u32,
     ptr: [*c]const u8,

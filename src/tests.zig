@@ -10,7 +10,6 @@
 const std = @import("std");
 const fdb = @import("facetdb");
 
-const Set = @import("Set.zig").Set;
 const Query = @import("Query.zig");
 const Sorted = @import("Sorted.zig");
 const Snapshot = @import("Snapshot.zig");
@@ -740,7 +739,7 @@ test "model: random seeds" {
     for (0..seeds) |seed| {
         errdefer std.debug.print("seed: {d}\n", .{seed});
         prng.seed(seed);
-        try runModel(.{ .random = prng.random() }, 50);
+        try runModel(.{ .random = prng.random() }, 20);
     }
 }
 

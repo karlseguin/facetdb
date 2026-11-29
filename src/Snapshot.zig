@@ -58,7 +58,7 @@ pub const Schema = struct {
     }
 };
 
-pub const Slot = struct {
+const Slot = struct {
     set: ?*const Set = null,
     // Sorted by name
     children: ?*const Children = null,
@@ -93,7 +93,7 @@ pub fn docCount(self: *const Snapshot) u32 {
 
 // Fails if the snapshot was already reclaimed, in which case it's no longer
 // the current one.
-pub fn tryAcquire(self: *Snapshot) bool {
+fn tryAcquire(self: *Snapshot) bool {
     var ref = self.ref.load(.monotonic);
     while (ref != 0) {
         ref = self.ref.cmpxchgWeak(ref, ref + 1, .acquire, .monotonic) orelse return true;

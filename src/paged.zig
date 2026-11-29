@@ -18,7 +18,7 @@ pub const Garbage = struct {
         try self.items.append(allocator, .{ .ptr = @ptrCast(@constCast(ptr)), .len = 1, .free = one(T) });
     }
 
-    pub fn addSlice(self: *Garbage, allocator: Allocator, slice: anytype) !void {
+    fn addSlice(self: *Garbage, allocator: Allocator, slice: anytype) !void {
         if (slice.len == 0) {
             return;
         }
@@ -26,7 +26,7 @@ pub const Garbage = struct {
         try self.items.append(allocator, .{ .ptr = @ptrCast(@constCast(slice.ptr)), .len = slice.len, .free = many(T) });
     }
 
-    pub fn destroyNow(allocator: Allocator, ptr: anytype) void {
+    fn destroyNow(allocator: Allocator, ptr: anytype) void {
         const T = @typeInfo(@TypeOf(ptr)).pointer.child;
         one(T)(@ptrCast(@constCast(ptr)), 1, allocator);
     }

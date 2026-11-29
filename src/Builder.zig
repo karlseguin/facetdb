@@ -3,11 +3,9 @@ const fdb = @import("facetdb");
 
 const tuning = @import("tuning.zig");
 const Storage = @import("Storage.zig");
-const Snapshot = @import("Snapshot.zig");
 const Transition = @import("Transition.zig");
 
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
 
 const Builder = @This();
 
