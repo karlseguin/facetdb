@@ -28,10 +28,10 @@ pub fn build(b: *std.Build) !void {
         });
     };
 
-    const c_lib = cLibrary(b, target, optimize);
+    const c_lib = cLibrary(b, target, optimize, false);
     const roaring_mod = roaring_c.createModule();
     const tidesdb_mod = tidesdb_c.createModule();
-    const mod = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, false);
+    const mod = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, false, false);
     try b.modules.put(b.graph.arena, "facetdb", mod);
 
     const exe = b.addExecutable(.{
@@ -103,6 +103,32 @@ pub fn build(b: *std.Build) !void {
     }
 
     {
+        // zig build lib: libfacetdb.so + include/facetdb.h, for other languages.
+        // Everything is compiled again, position independent.
+        const pic_mod = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, cLibrary(b, target, optimize, true), false, true);
+        const lib = b.addLibrary(.{
+            .name = "facetdb",
+            .linkage = .dynamic,
+            // the self-hosted linker ignores the version script
+            .use_llvm = true,
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .pic = true,
+                .link_libc = true,
+                .root_source_file = b.path("src/c.zig"),
+                .imports = &.{
+                    .{ .name = "facetdb", .module = pic_mod },
+                },
+            }),
+        });
+        lib.version_script = b.path("include/facetdb.map");
+        const lib_step = b.step("lib", "Build the shared library for the C API");
+        lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+        lib_step.dependOn(&b.addInstallHeaderFile(b.path("include/facetdb.h"), "facetdb.h").step);
+    }
+
+    {
         // zig build test --fuzz -Dfuzz
         // -- fuzz needs llvm and the default test runner
         const fuzz = b.option(bool, "fuzz", "Build the tests for zig build test --fuzz") orelse false;
@@ -113,7 +139,7 @@ pub fn build(b: *std.Build) !void {
                 .name = "test-tiny",
                 .test_runner = if (fuzz) null else .{ .path = b.path("test_runner.zig"), .mode = .simple },
                 .use_llvm = if (fuzz) true else null,
-                .root_module = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, true),
+                .root_module = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, true, false),
             });
             test_step.dependOn(&b.addRunArtifact(tests).step);
         }
@@ -138,6 +164,7 @@ fn facetModule(
     tidesdb_c: *std.Build.Module,
     c_lib: *std.Build.Step.Compile,
     tiny: bool,
+    pic: bool,
 ) *std.Build.Module {
     const options = b.addOptions();
     options.addOption(bool, "tiny", tiny);
@@ -146,6 +173,7 @@ fn facetModule(
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .pic = if (pic) true else null,
         .root_source_file = b.path("src/facetdb.zig"),
         .imports = &.{
             .{ .name = "roaring_c", .module = roaring_c },
@@ -163,7 +191,7 @@ fn facetModule(
 }
 
 // CRoaring, tidesdb and lz4 as one static library.
-fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, pic: bool) *std.Build.Step.Compile {
     const lz4 = b.dependency("lz4", .{});
     const croaring = b.dependency("croaring", .{});
     const tidesdb = b.dependency("tidesdb", .{});
@@ -173,6 +201,7 @@ fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         .optimize = optimize,
         .link_libc = true,
         .fuzz = false,
+        .pic = if (pic) true else null,
     });
 
     // CRoaring
@@ -322,7 +351,7 @@ fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     });
 
     return b.addLibrary(.{
-        .name = "facetdb-c",
+        .name = if (pic) "facetdb-c-pic" else "facetdb-c",
         .linkage = .static,
         .root_module = c_mod,
     });

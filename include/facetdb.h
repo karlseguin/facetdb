@@ -1,0 +1,135 @@
+// facetdb C API. Build with `zig build lib` (zig-out/lib/libfacetdb.so).
+//
+// Every function that can fail returns 0 on success, or an error code that
+// facetdb_error_name turns into a name ("FacetTooLong", "UnknownSortField", ...).
+//
+// Strings are length-prefixed and need not be null-terminated. Strings passed
+// in are only read during the call. Strings in a result are valid until it is
+// freed.
+//
+// A database can be used from multiple threads.
+#ifndef FACETDB_H
+#define FACETDB_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct facetdb_database facetdb_database;
+
+typedef struct {
+	uint32_t len;
+	const char *ptr;
+} facetdb_string;
+
+typedef struct {
+	facetdb_string name;
+	facetdb_string value;
+} facetdb_facet;
+
+typedef struct {
+	const char *db_path; // null-terminated, created if missing
+	char hierarchy_sep;  // 0 for none, e.g. '/' makes "tea/green" a child of "tea"
+	// Facets with these names aren't indexed as sets. Their value is numeric
+	// and queries can sort by them.
+	const facetdb_string *sort_fields;
+	uint32_t sort_fields_len;
+} facetdb_config;
+
+// Values within a clause are OR'd, clauses are AND'd.
+typedef struct {
+	facetdb_string name;
+	const facetdb_string *values;
+	uint32_t values_len;
+} facetdb_clause;
+
+enum {
+	FACETDB_ORDER_NAME = 0,
+	FACETDB_ORDER_COUNT = 1, // highest first, then by name
+};
+
+// Asks for the counts of a facet's values (the children of `parent`, or the
+// facet's top level when parent is empty).
+typedef struct {
+	facetdb_string name;
+	facetdb_string parent;
+	uint32_t limit;     // 0 for every value
+	uint32_t min_count; // values with fewer documents are left out (1 hides empty ones)
+	uint8_t order;      // FACETDB_ORDER_*
+	uint8_t disjunctive; // count as if the query had no clause for this facet
+} facetdb_facet_request;
+
+typedef struct {
+	uint32_t limit; // 0 to only get the total and facets
+	uint32_t offset;
+	facetdb_string sort_field; // one of the config's sort_fields, len 0 for doc id order
+	uint8_t sort_desc;
+	const facetdb_clause *clauses;
+	uint32_t clauses_len;
+	const facetdb_facet_request *facets;
+	uint32_t facets_len;
+} facetdb_query;
+
+typedef struct {
+	facetdb_string value;
+	uint32_t count;
+	uint8_t has_children;
+} facetdb_value;
+
+typedef struct {
+	facetdb_string name;
+	facetdb_string parent;
+	const facetdb_value *values;
+	uint32_t values_len;
+} facetdb_panel;
+
+typedef struct {
+	uint32_t total; // number of matching documents
+	uint64_t generation;
+	const uint32_t *docs;
+	uint32_t docs_len;
+	const facetdb_panel *panels; // one per facetdb_query.facets, in the same order
+	uint32_t panels_len;
+	void *handle; // private
+} facetdb_result;
+
+typedef struct {
+	facetdb_string name;
+	facetdb_string value;
+	uint64_t count;
+} facetdb_child;
+
+typedef struct {
+	const facetdb_child *children;
+	uint32_t len;
+	void *handle; // private
+} facetdb_children_result;
+
+const char *facetdb_error_name(int err);
+
+int facetdb_open(const facetdb_config *config, facetdb_database **out);
+// No other thread may be using the database, and every result must be freed.
+void facetdb_close(facetdb_database *db);
+
+// Queues the document, replacing what it had. Not visible until facetdb_update.
+int facetdb_insert(facetdb_database *db, uint32_t id, const facetdb_facet *facets, uint32_t len);
+int facetdb_delete(facetdb_database *db, uint32_t id);
+// Applies everything queued and publishes a new snapshot.
+int facetdb_update(facetdb_database *db);
+
+// On success, the result must be freed with facetdb_result_free.
+int facetdb_query_run(facetdb_database *db, const facetdb_query *query, facetdb_result *out);
+void facetdb_result_free(facetdb_result *result);
+
+// The direct children of a facet value, sorted by name. An empty value is
+// the facet's top level. Must be freed with facetdb_children_free.
+int facetdb_children(facetdb_database *db, facetdb_string name, facetdb_string value, facetdb_children_result *out);
+void facetdb_children_free(facetdb_children_result *result);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
