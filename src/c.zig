@@ -130,8 +130,26 @@ export fn facetdb_close(db: *Database) void {
     db.deinit();
 }
 
-export fn facetdb_insert(db: *Database, id: u32, facets: [*]const fdb.Facet, len: u32) c_int {
-    db.insertDocument(id, .{ .len = len, .ptr = facets }) catch |err| return code(err);
+// C callers pass NULL with a len of 0
+fn toFacets(ptr: ?[*]const fdb.Facet, len: u32) fdb.Facets {
+    if (len == 0) return .{ .len = 0, .ptr = &.{} };
+    return .{ .len = len, .ptr = ptr.? };
+}
+
+export fn facetdb_insert(db: *Database, id: u32, list: ?[*]const fdb.Facet, len: u32) c_int {
+    db.insertDocument(id, toFacets(list, len)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_patch(
+    db: *Database,
+    id: u32,
+    add: ?[*]const fdb.Facet,
+    add_len: u32,
+    remove: ?[*]const fdb.Facet,
+    remove_len: u32,
+) c_int {
+    db.patchDocument(id, toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
     return 0;
 }
 

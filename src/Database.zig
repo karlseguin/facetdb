@@ -100,13 +100,30 @@ pub fn children(self: *Database, name: []const u8, value: []const u8) !ChildIter
 }
 
 // Queues the document, replacing what it had. It isn't visible until update.
+// A document without facets is deleted.
 // The indexes are arrays over the document ids
 pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
+    try self.validate(facets, true);
+    try self.storage.queueUpsert(self.allocator, id, facets);
+}
+
+// Queues changes to the document's facets. It isn't visible until update.
+// Removes are applied first and an empty value removes every value of that
+// facet. Sorted fields are always unique, so adding one replaces the old one
+// (if there is any). If the document doesn't exist, it's created. If it has no
+// more facets, it's deleted.
+pub fn patchDocument(self: *Database, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
+    try self.validate(add, true);
+    try self.validate(remove, false);
+    try self.storage.queuePatch(self.allocator, id, add, remove);
+}
+
+fn validate(self: *const Database, facets: fdb.Facets, check_sort_values: bool) !void {
     for (facets.ptr[0..facets.len]) |facet| {
         if (@as(usize, facet.name.len) + 1 + facet.value.len > std.math.maxInt(u16)) {
             return error.FacetTooLong;
         }
-        if (self.schema.sort_fields.len == 0) {
+        if (check_sort_values == false or self.schema.sort_fields.len == 0) {
             continue;
         }
         if (self.schema.sortField(facet.name.ptr[0..facet.name.len]) != null) {
@@ -115,7 +132,6 @@ pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
             }
         }
     }
-    try self.storage.queueUpsert(self.allocator, id, facets);
 }
 
 pub fn deleteDocument(self: *Database, id: u32) !void {

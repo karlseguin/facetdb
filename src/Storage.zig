@@ -13,6 +13,18 @@ const CIterator = *c.tidesdb_iter_t;
 
 const meta_pending_key = "p";
 
+// The pending queue is a log wher several changes to the same document can be
+// queued between updates. A key is the document id + a sequence, so that the
+// changes can be applied inorder.
+const pending_key_len = 12;
+
+// Always the first part of a change
+const Op = enum(u8) {
+    delete = 0,
+    replace = 1, // followed by the document's FacetKeys
+    patch = 2, // followed by a little-endian u32 byte length of the removes, the removes' FacetKeys, then the adds' FacetKeys
+};
+
 const Storage = @This();
 
 io: Io,
@@ -22,6 +34,7 @@ meta_cf: *c.tidesdb_column_family_t,
 
 pending_state: u1,
 pending_mutex: Io.RwLock,
+pending_seq: std.atomic.Value(u64),
 pending_queued_cf: *c.tidesdb_column_family_t,
 pending_upgrade_cf: *c.tidesdb_column_family_t,
 
@@ -55,16 +68,34 @@ pub fn init(io: Io, path: [:0]const u8) !Storage {
         break :blk 0;
     };
 
-    return .{
+    var self: Storage = .{
         .io = io,
         .db = db,
         .doc_cf = doc_cf,
         .meta_cf = meta_cf,
         .pending_mutex = .init,
+        .pending_seq = .init(0),
         .pending_state = pending_state,
         .pending_queued_cf = pending_queued_cf,
         .pending_upgrade_cf = pending_upgrade_cf,
     };
+
+    // Whatever is still pending was queued before this sequence.
+    var seq: u64 = 0;
+    for ([_]*c.tidesdb_column_family_t{ pending_queued_cf, pending_upgrade_cf }) |cf| {
+        var it = try self.iterator(cf);
+        defer it.deinit();
+        while (it.next()) {
+            const key = try it.key();
+            defer free(key.ptr);
+            if (key.len != pending_key_len) {
+                return error.InvalidData;
+            }
+            seq = @max(seq, std.mem.readInt(u64, key[4..12], .big) + 1);
+        }
+    }
+    self.pending_seq = .init(seq);
+    return self;
 }
 
 pub fn deinit(self: *const Storage) void {
@@ -72,48 +103,96 @@ pub fn deinit(self: *const Storage) void {
 }
 
 pub fn queueUpsert(self: *Storage, allocator: Allocator, id: u32, facets: fdb.Facets) !void {
-    var payload_len: usize = 0;
-    for (facets.ptr[0..facets.len]) |facet| {
-        payload_len += 2 + facet.name.len + 1 + facet.value.len;
+    const list = facets.ptr[0..facets.len];
+    var payload_len: usize = 1;
+    for (list) |facet| {
+        payload_len += facetKeyLen(facet);
     }
-    var data = try allocator.alloc(u8, payload_len);
+    const data = try allocator.alloc(u8, payload_len);
     defer allocator.free(data);
 
-    var buf = data[0..];
-    for (facets.ptr[0..facets.len]) |facet| {
-        const name = facet.name.ptr[0..facet.name.len];
-        const value = facet.value.ptr[0..facet.value.len];
-        const key_len = name.len + 1 + value.len;
-
-        std.mem.writeInt(u16, buf[0..2], @intCast(key_len), .little);
-        @memcpy(buf[2..][0..name.len], name);
-        buf[2 + name.len] = 0;
-        @memcpy(buf[3 + name.len ..][0..value.len], value);
-        buf = buf[2 + key_len ..];
+    data[0] = @intFromEnum(Op.replace);
+    var pos: usize = 1;
+    for (list) |facet| {
+        pos += writeFacetKey(data[pos..], facet);
     }
-
-    const id_buf: [4]u8 = @bitCast(id);
-
-    self.pending_mutex.lockSharedUncancelable(self.io);
-    defer self.pending_mutex.unlockShared(self.io);
-    return self.put(self.pending_queued_cf, &id_buf, data);
+    return self.queue(id, data);
 }
 
 pub fn queueDelete(self: *Storage, id: u32) !void {
-    const id_buf: [4]u8 = @bitCast(id);
+    return self.queue(id, &.{@intFromEnum(Op.delete)});
+}
+
+// Removes are applied before adds.
+pub fn queuePatch(self: *Storage, allocator: Allocator, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
+    const adds = add.ptr[0..add.len];
+    const removes = remove.ptr[0..remove.len];
+
+    var remove_len: usize = 0;
+    for (removes) |facet| {
+        remove_len += facetKeyLen(facet);
+    }
+    var add_len: usize = 0;
+    for (adds) |facet| {
+        add_len += facetKeyLen(facet);
+    }
+    if (remove_len > std.math.maxInt(u32)) {
+        return error.PatchTooLarge;
+    }
+
+    const data = try allocator.alloc(u8, 5 + remove_len + add_len);
+    defer allocator.free(data);
+
+    data[0] = @intFromEnum(Op.patch);
+    std.mem.writeInt(u32, data[1..5], @intCast(remove_len), .little);
+    var pos: usize = 5;
+    for (removes) |facet| {
+        pos += writeFacetKey(data[pos..], facet);
+    }
+    for (adds) |facet| {
+        pos += writeFacetKey(data[pos..], facet);
+    }
+    return self.queue(id, data);
+}
+
+fn queue(self: *Storage, id: u32, data: []const u8) !void {
+    var key: [pending_key_len]u8 = undefined;
+    key[0..4].* = @bitCast(id);
 
     self.pending_mutex.lockSharedUncancelable(self.io);
     defer self.pending_mutex.unlockShared(self.io);
-    return self.put(self.pending_queued_cf, &id_buf, &.{});
+    // Taken with the lock held, so that a change can't end up in a later
+    // update than one queued after it.
+    std.mem.writeInt(u64, key[4..12], self.pending_seq.fetchAdd(1, .monotonic), .big);
+    return self.put(self.pending_queued_cf, &key, data);
 }
 
-pub fn getPendingDocuments(self: *Storage) !PendingDocumentIterator {
+fn facetKeyLen(facet: fdb.Facet) usize {
+    return 2 + facet.name.len + 1 + facet.value.len;
+}
+
+// u16 length, name, 0, value. Returns how much was written.
+fn writeFacetKey(buf: []u8, facet: fdb.Facet) usize {
+    const name = facet.name.ptr[0..facet.name.len];
+    const value = facet.value.ptr[0..facet.value.len];
+    const key_len = name.len + 1 + value.len;
+
+    std.mem.writeInt(u16, buf[0..2], @intCast(key_len), .little);
+    @memcpy(buf[2..][0..name.len], name);
+    buf[2 + name.len] = 0;
+    @memcpy(buf[3 + name.len ..][0..value.len], value);
+    return 2 + key_len;
+}
+
+pub fn getPendingDocuments(self: *Storage, allocator: Allocator, schema: *const Schema) !PendingDocumentIterator {
     {
         var it = try self.iterator(self.pending_upgrade_cf);
         if (it.hasEntries()) {
             // a previous upgrade failed, we need to re-process pending_upgrade_cf
             return .{
                 .it = it,
+                .schema = schema,
+                .allocator = allocator,
                 .doc_cf = self.doc_cf,
                 .pending_cf = self.pending_upgrade_cf,
             };
@@ -133,6 +212,8 @@ pub fn getPendingDocuments(self: *Storage) !PendingDocumentIterator {
     }
 
     return .{
+        .schema = schema,
+        .allocator = allocator,
         .doc_cf = self.doc_cf,
         .pending_cf = self.pending_upgrade_cf,
         .it = try self.iterator(self.pending_upgrade_cf),
@@ -281,11 +362,27 @@ pub const Iterator = struct {
     }
 };
 
+// Yields one Action per document with pending changes: what it was (from
+// doc_cf) and what it is once every change queued for it is applied. A
+// document without any facet left doesn't exist.
 const PendingDocumentIterator = struct {
     it: Iterator,
+    allocator: Allocator,
+    schema: *const Schema,
     doc_cf: *c.tidesdb_column_family_t,
     pending_cf: *c.tidesdb_column_family_t,
+    done: bool = false,
 
+    // What the last Action points to, released on the next call to next.
+    // tidesdb buffers:
+    held: std.ArrayList([]u8) = .empty,
+    // the document's FacetKeys, as changes are applied
+    keys: std.ArrayList([]const u8) = .empty,
+    // keys, encoded
+    encoded: std.ArrayList(u8) = .empty,
+
+    // The facets point into the iterator and are valid until the next call
+    // to next.
     const Action = union(enum) {
         delete: Delete,
         insert: Insert,
@@ -294,42 +391,25 @@ const PendingDocumentIterator = struct {
 
     const Delete = struct {
         id: u32,
-        old_facets: ?FacetKeys,
-        _id_ptr: [*c]u8,
-
-        pub fn deinit(self: *const Delete) void {
-            c.tidesdb_free(@constCast(self._id_ptr));
-            if (self.old_facets) |ef| {
-                c.tidesdb_free(@constCast(ef.buf.ptr));
-            }
-        }
+        old_facets: FacetKeys,
     };
 
     const Insert = struct {
         id: u32,
         new_facets: FacetKeys,
-        _id_ptr: [*c]u8,
-
-        pub fn deinit(self: *const Insert) void {
-            c.tidesdb_free(@constCast(self._id_ptr));
-            c.tidesdb_free(@constCast(self.new_facets.buf.ptr));
-        }
     };
 
     const Update = struct {
         id: u32,
         new_facets: FacetKeys,
         old_facets: FacetKeys,
-        _id_ptr: [*c]u8,
-
-        pub fn deinit(self: *const Update) void {
-            c.tidesdb_free(@constCast(self._id_ptr));
-            c.tidesdb_free(@constCast(self.new_facets.buf.ptr));
-            c.tidesdb_free(@constCast(self.old_facets.buf.ptr));
-        }
     };
 
-    pub fn deinit(self: *const PendingDocumentIterator) void {
+    pub fn deinit(self: *PendingDocumentIterator) void {
+        self.release();
+        self.held.deinit(self.allocator);
+        self.keys.deinit(self.allocator);
+        self.encoded.deinit(self.allocator);
         self.it.deinit();
     }
 
@@ -341,45 +421,193 @@ const PendingDocumentIterator = struct {
         _ = c.tidesdb_txn_rollback(self.it.txn);
     }
 
-    pub fn next(self: *PendingDocumentIterator) !?Action {
-        if (self.it.next() == false) {
-            return null;
+    fn release(self: *PendingDocumentIterator) void {
+        for (self.held.items) |buf| {
+            freeValue(buf);
         }
-        const key = try self.it.key();
-        errdefer c.tidesdb_free(@constCast(key.ptr));
+        self.held.clearRetainingCapacity();
+    }
 
-        const id: u32 = @bitCast(key[0..4].*);
-
-        const value = try self.it.value();
-        errdefer freeValue(value);
-
-        const existing = try getTxn(self.it.txn, self.doc_cf, key);
-        errdefer if (existing) |e| {
-            c.tidesdb_free(@constCast(e.ptr));
+    fn hold(self: *PendingDocumentIterator, buf: []u8) !void {
+        self.held.append(self.allocator, buf) catch |err| {
+            freeValue(buf);
+            return err;
         };
+    }
 
+    pub fn next(self: *PendingDocumentIterator) !?Action {
+        self.release();
+
+        while (self.done == false) {
+            if (self.it.next() == false) {
+                self.done = true;
+                return null;
+            }
+
+            const first_key = try self.it.key();
+            try self.hold(first_key);
+            if (first_key.len != pending_key_len) {
+                return error.InvalidData;
+            }
+            const id_buf = first_key[0..4];
+            const id: u32 = @bitCast(id_buf.*);
+
+            const existing: ?[]u8 = try getTxn(self.it.txn, self.doc_cf, id_buf);
+            if (existing) |e| {
+                try self.hold(e);
+            }
+
+            self.keys.clearRetainingCapacity();
+            if (existing) |e| {
+                var facets: FacetKeys = .{ .buf = e };
+                while (try facets.next()) |key| {
+                    try self.keys.append(self.allocator, key);
+                }
+            }
+
+            try self.applyCurrent();
+            while (true) {
+                if (self.it.next() == false) {
+                    self.done = true;
+                    break;
+                }
+                const key = try self.it.key();
+                if (key.len != pending_key_len or std.mem.eql(u8, key[0..4], id_buf) == false) {
+                    // the next document's, leave it for the next call
+                    free(key.ptr);
+                    self.it.started = false;
+                    break;
+                }
+                try self.hold(key);
+                try self.applyCurrent();
+            }
+
+            self.encoded.clearRetainingCapacity();
+            for (self.keys.items) |key| {
+                var len: [2]u8 = undefined;
+                std.mem.writeInt(u16, &len, @intCast(key.len), .little);
+                try self.encoded.appendSlice(self.allocator, &len);
+                try self.encoded.appendSlice(self.allocator, key);
+            }
+            const new_facets: FacetKeys = .{ .buf = self.encoded.items };
+
+            if (existing) |e| {
+                if (new_facets.buf.len == 0) {
+                    return .{ .delete = .{ .id = id, .old_facets = .{ .buf = e } } };
+                }
+                return .{ .update = .{ .id = id, .new_facets = new_facets, .old_facets = .{ .buf = e } } };
+            }
+            if (new_facets.buf.len != 0) {
+                return .{ .insert = .{ .id = id, .new_facets = new_facets } };
+            }
+            // didn't exist and still doesn't
+            self.release();
+        }
+        return null;
+    }
+
+    // applies the change the iterator is on to keys
+    fn applyCurrent(self: *PendingDocumentIterator) !void {
+        const value = try self.it.value();
+        try self.hold(value);
         if (value.len == 0) {
-            freeValue(value);
-            return .{ .delete = .{
-                .id = id,
-                .old_facets = if (existing) |e| .{ .buf = e } else null,
-                ._id_ptr = @constCast(key.ptr),
-            } };
+            return error.InvalidData;
         }
 
-        if (existing) |e| {
-            return .{ .update = .{
-                .id = id,
-                .new_facets = .{ .buf = value },
-                .old_facets = .{ .buf = e },
-                ._id_ptr = @constCast(key).ptr,
-            } };
+        const keys = &self.keys;
+        const op = std.enums.fromInt(Op, value[0]) orelse return error.InvalidData;
+        switch (op) {
+            .delete => keys.clearRetainingCapacity(),
+            .replace => {
+                keys.clearRetainingCapacity();
+                var facets: FacetKeys = .{ .buf = value[1..] };
+                while (try facets.next()) |key| {
+                    try keys.append(self.allocator, key);
+                }
+            },
+            .patch => {
+                if (value.len < 5) {
+                    return error.InvalidData;
+                }
+                const remove_len = std.mem.readInt(u32, value[1..5], .little);
+                if (value.len - 5 < remove_len) {
+                    return error.InvalidData;
+                }
+                var removes: FacetKeys = .{ .buf = value[5..][0..remove_len] };
+                while (try removes.next()) |key| {
+                    try self.removeFacet(key);
+                }
+                var adds: FacetKeys = .{ .buf = value[5 + remove_len ..] };
+                while (try adds.next()) |key| {
+                    try self.addFacet(key);
+                }
+            },
         }
-        return .{ .insert = .{
-            .id = id,
-            .new_facets = .{ .buf = value },
-            ._id_ptr = @constCast(key).ptr,
-        } };
+    }
+
+    // An empty value removes every value of the facet.
+    fn removeFacet(self: *PendingDocumentIterator, key: []const u8) !void {
+        const name, const value = try splitKey(key);
+        self.removeMatching(name, if (value.len == 0) null else value);
+    }
+
+    // A sort field has one value, which an add replaces. Otherwise, adding a
+    // value the document already has does nothing.
+    fn addFacet(self: *PendingDocumentIterator, key: []const u8) !void {
+        const name, const value = try splitKey(key);
+        if (self.schema.sortField(name) != null) {
+            self.removeMatching(name, null);
+        } else {
+            for (self.keys.items) |existing| {
+                if (isFacet(existing, name) and self.sameValue(existing[name.len + 1 ..], value)) {
+                    return;
+                }
+            }
+        }
+        try self.keys.append(self.allocator, key);
+    }
+
+    // Removes the keys of facet `name` with `value`, or with any value if null.
+    fn removeMatching(self: *PendingDocumentIterator, name: []const u8, value: ?[]const u8) void {
+        const keys = &self.keys;
+        var i: usize = 0;
+        while (i < keys.items.len) {
+            const existing = keys.items[i];
+            if (isFacet(existing, name)) {
+                if (value == null or self.sameValue(existing[name.len + 1 ..], value.?)) {
+                    _ = keys.orderedRemove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn splitKey(key: []const u8) !struct { []const u8, []const u8 } {
+        const name_end = std.mem.indexOfScalar(u8, key, 0) orelse return error.InvalidData;
+        return .{ key[0..name_end], key[name_end + 1 ..] };
+    }
+
+    fn isFacet(key: []const u8, name: []const u8) bool {
+        return key.len > name.len and key[name.len] == 0 and std.mem.startsWith(u8, key, name);
+    }
+
+    // Values are the same if they expand to the same keys: with '/' as the
+    // separator, "/a//b/" is "a/b".
+    fn sameValue(self: *const PendingDocumentIterator, a: []const u8, b: []const u8) bool {
+        const sep = self.schema.hierarchy_sep;
+        if (sep == 0) {
+            return std.mem.eql(u8, a, b);
+        }
+        var ia = std.mem.tokenizeScalar(u8, a, sep);
+        var ib = std.mem.tokenizeScalar(u8, b, sep);
+        while (true) {
+            const sa = ia.next() orelse return ib.next() == null;
+            const sb = ib.next() orelse return false;
+            if (std.mem.eql(u8, sa, sb) == false) {
+                return false;
+            }
+        }
     }
 
     pub fn deleteDocument(self: *const PendingDocumentIterator, id: u32) !void {

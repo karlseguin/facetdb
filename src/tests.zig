@@ -162,13 +162,27 @@ const ModelDoc = struct {
     mask: Mask = .empty,
     values: [sort_fields.len]f64 = @splat(Sorted.missing),
     // indexes into Universe.raws
-    raws: [10]u8 = undefined,
+    raws: [24]u8 = undefined,
     raw_len: u8 = 0,
 
     fn add(self: *ModelDoc, u: *const Universe, raw: usize) void {
         self.raws[self.raw_len] = @intCast(raw);
         self.raw_len += 1;
         self.mask.setUnion(u.raws[raw].mask);
+    }
+
+    // removes the facet's raws: every one when raw is null
+    fn removeWhere(self: *ModelDoc, u: *const Universe, name: []const u8, raw: ?usize) void {
+        var len: u8 = 0;
+        self.mask = .empty;
+        for (self.raws[0..self.raw_len]) |r| {
+            const matches = if (raw) |x| r == x else std.mem.eql(u8, u.raws[r].name, name);
+            if (matches) continue;
+            self.raws[len] = r;
+            len += 1;
+            self.mask.setUnion(u.raws[r].mask);
+        }
+        self.raw_len = len;
     }
 
     const prices = [_]f64{ -2, 0, 1.5, 3, 3, 10, 99.99, 1250 };
@@ -925,6 +939,79 @@ fn insertModelDoc(db: *fdb.Database, src: Source, u: *const Universe, id: u32, d
     try db.insertDocument(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
 }
 
+// Applies a random patch to the model's document and queues it.
+fn randomPatch(db: *fdb.Database, src: Source, u: *const Universe, doc: *ModelDoc, id: u32) !void {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var adds: std.ArrayList(fdb.Facet) = .empty;
+    var removes: std.ArrayList(fdb.Facet) = .empty;
+    if (doc.exists == false) {
+        doc.* = .{};
+    }
+
+    for (0..src.below(3)) |_| {
+        if (src.chance(15)) {
+            // every value of a facet
+            const g = src.below(Universe.facet_names.len);
+            try removes.append(arena, toFacet(Universe.facet_names[g], ""));
+            doc.removeWhere(u, Universe.facet_names[g], null);
+            continue;
+        }
+        // usually one it has
+        const raw = if (doc.raw_len != 0 and src.chance(70)) doc.raws[src.below(doc.raw_len)] else u.pick(src, src.below(Universe.facet_names.len));
+        try removes.append(arena, toFacet(u.raws[raw].name, try oddValue(arena, src, u.raws[raw].value)));
+        doc.removeWhere(u, u.raws[raw].name, raw);
+    }
+    for (0..src.below(4)) |_| {
+        const raw = u.pick(src, src.below(Universe.facet_names.len));
+        try adds.append(arena, toFacet(u.raws[raw].name, try oddValue(arena, src, u.raws[raw].value)));
+        for (doc.raws[0..doc.raw_len]) |r| {
+            if (r == raw) break;
+        } else if (doc.raw_len < doc.raws.len) {
+            doc.add(u, raw);
+        } else {
+            // the model is full
+            _ = adds.pop();
+        }
+    }
+    for (sort_fields, 0..) |name, i| {
+        if (src.chance(20)) {
+            try removes.append(arena, toFacet(name, ""));
+            doc.values[i] = Sorted.missing;
+        }
+        if (src.chance(20)) {
+            const value = ModelDoc.prices[src.below(ModelDoc.prices.len)];
+            try adds.append(arena, toFacet(name, try std.fmt.allocPrint(arena, "{d}", .{value})));
+            doc.values[i] = value;
+        }
+    }
+
+    doc.exists = doc.raw_len != 0;
+    for (doc.values) |v| {
+        doc.exists = doc.exists or Sorted.isMissing(v) == false;
+    }
+    if (doc.exists == false) {
+        doc.* = .{};
+    }
+
+    try db.patchDocument(
+        id,
+        .{ .len = @intCast(adds.items.len), .ptr = adds.items.ptr },
+        .{ .len = @intCast(removes.items.len), .ptr = removes.items.ptr },
+    );
+}
+
+// empty segments are skipped: /a//b/ is a/b
+fn oddValue(arena: Allocator, src: Source, value: []const u8) ![]const u8 {
+    if (src.chance(80)) {
+        return value;
+    }
+    const doubled = try std.mem.replaceOwned(u8, arena, value, "/", "//");
+    return std.fmt.allocPrint(arena, "/{s}/", .{doubled});
+}
+
 test "database: random updates and reloads against a model" {
     var u: Universe = try .init(testing.allocator);
     defer u.deinit();
@@ -945,6 +1032,12 @@ test "database: random updates and reloads against a model" {
                 try t.db.deleteDocument(docId(change.slot));
             }
             model.docs[change.slot] = change.now orelse .{};
+        }
+
+        // patches, on documents that may have just been changed
+        for (0..src.below(30)) |_| {
+            const slot = src.below(doc_slots);
+            try randomPatch(t.db, src, &u, &model.docs[slot], docId(slot));
         }
 
         // nothing is visible until update
@@ -1097,4 +1190,130 @@ test "database: a store" {
 
     try testing.expectError(error.UnknownSortField, db.query(testing.allocator, .{ .sort = .{ .field = "brand" } }));
     try testing.expectError(error.InvalidSortValue, t.insert(9, &.{ "store:us", "price:cheap" }));
+}
+
+fn expectMissing(db: *fdb.Database, id: u32) !void {
+    var result = try db.query(testing.allocator, .{ .limit = 1000 });
+    defer result.deinit();
+    try testing.expectEqual(null, std.mem.indexOfScalar(u32, result.docs, id));
+}
+
+const TestPatch = struct {
+    add: []const []const u8 = &.{},
+    remove: []const []const u8 = &.{},
+};
+
+fn patch(db: *fdb.Database, id: u32, p: TestPatch) !void {
+    var add: [16]fdb.Facet = undefined;
+    var remove: [16]fdb.Facet = undefined;
+    for (p.add, add[0..p.add.len]) |facet, *f| {
+        const colon = std.mem.indexOfScalar(u8, facet, ':').?;
+        f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
+    }
+    for (p.remove, remove[0..p.remove.len]) |facet, *f| {
+        const colon = std.mem.indexOfScalar(u8, facet, ':').?;
+        f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
+    }
+    try db.patchDocument(id, .{ .len = @intCast(p.add.len), .ptr = &add }, .{ .len = @intCast(p.remove.len), .ptr = &remove });
+}
+
+// the values a document has for a facet
+fn expectFacet(db: *fdb.Database, id: u32, name: []const u8, expected: []const []const u8) !void {
+    var result = try db.query(testing.allocator, .{ .facets = &.{.{ .name = name }}, .clauses = &.{} });
+    defer result.deinit();
+    var found: std.ArrayList([]const u8) = .empty;
+    defer found.deinit(testing.allocator);
+    for (result.facets[0].values) |v| {
+        var r = try db.query(testing.allocator, .{ .limit = 1000, .clauses = &.{.{ .name = name, .values = &.{v.value} }} });
+        defer r.deinit();
+        if (std.mem.indexOfScalar(u32, r.docs, id) != null) {
+            try found.append(testing.allocator, v.value);
+        }
+    }
+    try testing.expectEqual(expected, found.items);
+}
+
+test "database: patches" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const db = t.db;
+
+    try t.insert(1, &.{ "store:us", "store:sg", "category:tea/green", "price:12" });
+    try db.update();
+
+    // no longer available in sg, now in ca
+    try patch(db, 1, .{ .add = &.{"store:ca"}, .remove = &.{"store:sg"} });
+    try expectFacet(db, 1, "store", &.{ "sg", "us" });
+    try db.update();
+    try expectFacet(db, 1, "store", &.{ "ca", "us" });
+
+    // adding what it has, removing what it doesn't: nothing
+    try patch(db, 1, .{ .add = &.{"store:us"}, .remove = &.{ "store:mx", "category:tea" } });
+    try db.update();
+    try expectFacet(db, 1, "store", &.{ "ca", "us" });
+    try expectFacet(db, 1, "category", &.{"tea"});
+
+    // values are compared as they're indexed
+    try patch(db, 1, .{ .remove = &.{"category:/tea//green/"}, .add = &.{"category:tea/black"} });
+    try db.update();
+    {
+        var it = try db.children("category", "tea");
+        defer it.deinit();
+        try testing.expectEqual("tea/black", it.next().?.value);
+        try testing.expectEqual(null, it.next());
+    }
+
+    // a sort field has one value
+    try t.insert(2, &.{ "store:us", "price:5" });
+    try patch(db, 1, .{ .add = &.{"price:3"} });
+    try db.update();
+    {
+        var result = try db.query(testing.allocator, .{ .limit = 10, .sort = .{ .field = "price" } });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{ 1, 2 }, result.docs);
+    }
+    try patch(db, 1, .{ .add = &.{"price:30"} });
+    try db.update();
+    {
+        var result = try db.query(testing.allocator, .{ .limit = 10, .sort = .{ .field = "price" } });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{ 2, 1 }, result.docs);
+    }
+
+    // an empty value removes them all
+    try patch(db, 1, .{ .remove = &.{ "store:", "price:" } });
+    try db.update();
+    try expectFacet(db, 1, "store", &.{});
+    {
+        // a document without a price sorts last
+        var result = try db.query(testing.allocator, .{ .limit = 10, .sort = .{ .field = "price", .desc = true } });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{ 2, 1 }, result.docs);
+    }
+
+    // changes queued between updates are applied in order, whatever they are
+    try t.insert(3, &.{"store:us"});
+    try patch(db, 3, .{ .add = &.{"store:ca"} });
+    try db.deleteDocument(3);
+    try patch(db, 3, .{ .add = &.{"store:sg"} });
+    try patch(db, 3, .{ .add = &.{"store:mx"} });
+    try patch(db, 3, .{ .remove = &.{"store:sg"} });
+    // and survive a restart
+    try t.reopen();
+    try t.db.update();
+    try expectFacet(t.db, 3, "store", &.{"mx"});
+
+    // left without a facet, it's deleted
+    try patch(t.db, 3, .{ .remove = &.{"store:mx"} });
+    try t.db.update();
+    try expectMissing(t.db, 3);
+
+    // removing from a document that doesn't exist doesn't create it
+    try patch(t.db, 4, .{ .remove = &.{"store:mx"} });
+    try t.db.update();
+    try expectMissing(t.db, 4);
+
+    try testing.expectError(error.InvalidSortValue, patch(t.db, 1, .{ .add = &.{"price:cheap"} }));
+    // a sort field's value is only checked when added
+    try patch(t.db, 1, .{ .remove = &.{"price:cheap"} });
 }

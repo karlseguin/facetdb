@@ -114,7 +114,16 @@ int facetdb_open(const facetdb_config *config, facetdb_database **out);
 void facetdb_close(facetdb_database *db);
 
 // Queues the document, replacing what it had. Not visible until facetdb_update.
+// A document without facets is deleted.
 int facetdb_insert(facetdb_database *db, uint32_t id, const facetdb_facet *facets, uint32_t len);
+// Queues changes to the document's facets. It isn't visible until update.
+// Removes are applied first and an empty value removes every value of that
+// facet. Sorted fields are always unique, so adding one replaces the old one
+// (if there is any). If the document doesn't exist, it's created. If it has no
+// more facets, it's deleted.
+int facetdb_patch(facetdb_database *db, uint32_t id,
+	const facetdb_facet *add, uint32_t add_len,
+	const facetdb_facet *remove, uint32_t remove_len);
 int facetdb_delete(facetdb_database *db, uint32_t id);
 // Applies everything queued and publishes a new snapshot.
 int facetdb_update(facetdb_database *db);
