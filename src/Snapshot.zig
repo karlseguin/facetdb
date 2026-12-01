@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 //   names: set name => slot id (in shards)
 //   forward: doc id => slot ids (in chunks)
 //   sorts: doc id => value (in pages), and doc ids ordered by value (in leaves)
+//   keys: doc id => the document's key (in pages, mapped id mode only)
 const Snapshot = @This();
 
 // On its own cache line, every query writes to it.
@@ -31,6 +32,10 @@ slot_len: u32 = 0,
 forward: Forward = .{},
 // One per Schema.sort_fields
 sorts: []const Sorted = &.{},
+// Mapped id mode only (empty otherwise)
+keys: Keys = .{},
+// Every doc id with a key is less than this
+doc_len: u32 = 0,
 
 // Set when the next generation is published. This snapshot holds a reference
 // to the next one, so that generations are reclaimed in order
@@ -65,6 +70,7 @@ const Slot = struct {
 };
 
 pub const Slots = paged.Paged(Slot, tuning.slot_page_bits, .{});
+pub const Keys = paged.Paged(?*const DocKey, tuning.key_page_bits, null);
 
 // The slot id of a set ("facet\x00value") or of a facet ("facet")
 pub fn find(self: *const Snapshot, name: []const u8) ?u32 {
@@ -85,6 +91,12 @@ pub fn set(self: *const Snapshot, id: u32) *const Set {
 pub fn children(self: *const Snapshot, id: u32) []const u32 {
     const list = self.slots.get(id).children orelse return &.{};
     return list.ids();
+}
+
+// The key of a document (mapped id mode).
+pub fn docKey(self: *const Snapshot, doc: u32) ?[]const u8 {
+    const key = self.keys.get(doc) orelse return null;
+    return key.bytes();
 }
 
 pub fn docCount(self: *const Snapshot) u32 {
@@ -155,6 +167,16 @@ pub fn destroy(self: *Snapshot) void {
         sorted.destroy(allocator);
     }
     allocator.free(self.sorts);
+
+    for (self.keys.pages) |maybe_page| {
+        const page = maybe_page orelse continue;
+        for (page) |maybe_key| {
+            if (maybe_key) |key| {
+                key.destroy(allocator);
+            }
+        }
+    }
+    self.keys.destroy(allocator);
 
     self.all.destroy(allocator);
     self.ref.store(0, .release);
@@ -283,6 +305,29 @@ pub const Children = extern struct {
 
     fn size(len: usize) usize {
         return @sizeOf(u32) * (1 + len);
+    }
+};
+
+// A document's key. A single allocation: the bytes follow the header.
+pub const DocKey = extern struct {
+    len: u32,
+
+    pub fn create(allocator: Allocator, key: []const u8) !*DocKey {
+        const buf = try allocator.alignedAlloc(u8, .of(DocKey), @sizeOf(DocKey) + key.len);
+        const self: *DocKey = @ptrCast(buf.ptr);
+        self.len = @intCast(key.len);
+        @memcpy(buf[@sizeOf(DocKey)..], key);
+        return self;
+    }
+
+    pub fn destroy(self: *const DocKey, allocator: Allocator) void {
+        const ptr: [*]align(@alignOf(DocKey)) const u8 = @ptrCast(self);
+        allocator.free(ptr[0 .. @sizeOf(DocKey) + self.len]);
+    }
+
+    pub fn bytes(self: *const DocKey) []const u8 {
+        const ptr: [*]const u8 = @ptrCast(self);
+        return ptr[@sizeOf(DocKey)..][0..self.len];
     }
 };
 

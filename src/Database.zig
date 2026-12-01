@@ -22,7 +22,7 @@ arena: std.heap.ArenaAllocator,
 current: Snapshot.Current,
 
 pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
-    const storage = try Storage.init(io, config.db_path);
+    const storage = try Storage.init(io, config.db_path, config.id_mode);
     errdefer storage.deinit();
 
     const self = try allocator.create(Database);
@@ -71,11 +71,28 @@ pub fn deinit(self: *Database) void {
     allocator.destroy(self);
 }
 
-// The caller must deinit the result
+pub fn idMode(self: *const Database) fdb.IdMode {
+    return self.storage.id_mode;
+}
+
+// The caller must deinit the result. In mapped id mode, result.keys are the
+// documents' keys (result.docs are internal ids, which are reused).
 pub fn query(self: *Database, allocator: Allocator, q: Query) !Query.Result {
     const snapshot = self.current.acquire();
-    errdefer snapshot.release();
-    return q.run(allocator, snapshot, &self.schema);
+    var result = q.run(allocator, snapshot, &self.schema) catch |err| {
+        snapshot.release();
+        return err;
+    };
+    errdefer result.deinit();
+
+    if (self.idMode() == .mapped) {
+        const keys = try result.arena.allocator().alloc([]const u8, result.docs.len);
+        for (keys, result.docs) |*key, doc| {
+            key.* = snapshot.docKey(doc).?;
+        }
+        result.keys = keys;
+    }
+    return result;
 }
 
 // The direct children of a node, sorted by name. value "" is the facet's top
@@ -103,8 +120,19 @@ pub fn children(self: *Database, name: []const u8, value: []const u8) !ChildIter
 // A document without facets is deleted.
 // The indexes are arrays over the document ids
 pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
+    try self.expectMode(.raw);
+    try self.insert(&.fromId(id), facets);
+}
+
+// insertDocument, for the mapped id mode
+pub fn insertKeyed(self: *Database, key: []const u8, facets: fdb.Facets) !void {
+    try self.expectMode(.mapped);
+    try self.insert(&try .fromKey(key), facets);
+}
+
+fn insert(self: *Database, doc: *const Storage.DocRef, facets: fdb.Facets) !void {
     try self.validate(facets, true);
-    try self.storage.queueUpsert(self.allocator, id, facets);
+    try self.storage.queueUpsert(self.allocator, doc, facets);
 }
 
 // Queues changes to the document's facets. It isn't visible until update.
@@ -113,9 +141,26 @@ pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
 // (if there is any). If the document doesn't exist, it's created. If it has no
 // more facets, it's deleted.
 pub fn patchDocument(self: *Database, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
+    try self.expectMode(.raw);
+    try self.patch(&.fromId(id), add, remove);
+}
+
+// patchDocument, for the mapped id mode
+pub fn patchKeyed(self: *Database, key: []const u8, add: fdb.Facets, remove: fdb.Facets) !void {
+    try self.expectMode(.mapped);
+    try self.patch(&try .fromKey(key), add, remove);
+}
+
+fn patch(self: *Database, doc: *const Storage.DocRef, add: fdb.Facets, remove: fdb.Facets) !void {
     try self.validate(add, true);
     try self.validate(remove, false);
-    try self.storage.queuePatch(self.allocator, id, add, remove);
+    try self.storage.queuePatch(self.allocator, doc, add, remove);
+}
+
+fn expectMode(self: *const Database, mode: fdb.IdMode) !void {
+    if (self.idMode() != mode) {
+        return error.WrongIdMode;
+    }
 }
 
 fn validate(self: *const Database, facets: fdb.Facets, check_sort_values: bool) !void {
@@ -135,7 +180,14 @@ fn validate(self: *const Database, facets: fdb.Facets, check_sort_values: bool) 
 }
 
 pub fn deleteDocument(self: *Database, id: u32) !void {
-    try self.storage.queueDelete(id);
+    try self.expectMode(.raw);
+    try self.storage.queueDelete(&.fromId(id));
+}
+
+// deleteDocument, for the mapped id mode
+pub fn deleteKeyed(self: *Database, key: []const u8) !void {
+    try self.expectMode(.mapped);
+    try self.storage.queueDelete(&try .fromKey(key));
 }
 
 // Applies everything that was queued. Builds the next generation of the

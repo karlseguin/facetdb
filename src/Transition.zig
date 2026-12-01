@@ -53,11 +53,23 @@ taken: usize = 0,
 // slot ids that become free once this is committed
 freed: std.ArrayList(u32) = .empty,
 
+// Mapped id mode: documents whose key is set or removed, and the doc ids that
+// come with that.
+key_changes: std.ArrayList(KeyChange) = .empty,
+doc_len: u32,
+// how many ids we used from the end of state.doc_free
+doc_taken: usize = 0,
+// doc ids that become free once this is committed
+doc_freed: std.ArrayList(u32) = .empty,
+
 // What outlives a single transition.
 pub const State = struct {
     pool: Snapshot.Pool,
     // Slot ids below the current generation's slot_len that aren't used
     free: std.ArrayList(u32) = .empty,
+    // Doc ids below the current generation's doc_len without a key (mapped
+    // id mode), lowest last so that it's reused first.
+    doc_free: std.ArrayList(u32) = .empty,
 
     pub fn init(allocator: Allocator) State {
         return .{ .pool = .{ .allocator = allocator } };
@@ -65,6 +77,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         self.free.deinit(self.pool.allocator);
+        self.doc_free.deinit(self.pool.allocator);
         self.pool.deinit();
     }
 };
@@ -83,6 +96,12 @@ const Delta = struct {
     removes: std.ArrayList(u32) = .empty,
     // The set's slot in the next generation, known once finish has built it
     id: u32 = none,
+};
+
+const KeyChange = struct {
+    id: u32,
+    // null removes it
+    key: ?[]const u8,
 };
 
 const DocChange = struct {
@@ -107,6 +126,7 @@ pub fn init(allocator: Allocator, schema: *const Schema, state: *State, old: *co
         .arena = .init(allocator),
         .tx = .{ .allocator = allocator },
         .slot_len = old.slot_len,
+        .doc_len = old.doc_len,
     };
 }
 
@@ -132,11 +152,13 @@ pub fn deinit(self: *Transition) void {
     }
     allocator.free(self.sorts);
     self.freed.deinit(allocator);
+    self.key_changes.deinit(allocator);
+    self.doc_freed.deinit(allocator);
     self.arena.deinit();
 }
 
 pub fn isEmpty(self: *const Transition) bool {
-    if (self.deltas.count() != 0 or self.all_adds.items.len != 0 or self.all_removes.items.len != 0) {
+    if (self.deltas.count() != 0 or self.all_adds.items.len != 0 or self.all_removes.items.len != 0 or self.key_changes.items.len != 0) {
         return false;
     }
     for (self.sorts) |list| {
@@ -211,6 +233,35 @@ pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
         if (@as(u64, @bitCast(old_value)) != @as(u64, @bitCast(new_value))) {
             try list.append(allocator, .{ .doc = id, .value = new_value });
         }
+    }
+}
+
+// Mapped id mode: an unused doc id for a new document. Ids freed by this
+// transition aren't reused by it (a document can only change once).
+pub fn allocDoc(self: *Transition) u32 {
+    const free = self.state.doc_free.items;
+    if (self.doc_taken < free.len) {
+        self.doc_taken += 1;
+        return free[free.len - self.doc_taken];
+    }
+    const id = self.doc_len;
+    self.doc_len += 1;
+    return id;
+}
+
+// Mapped id mode: gives a document its key, or removes it (and frees its id)
+// when key is null. Each document's key can only be changed once per
+// transition.
+pub fn setKey(self: *Transition, id: u32, key: ?[]const u8) !void {
+    const allocator = self.allocator;
+    const owned = if (key) |k| try self.arena.allocator().dupe(u8, k) else null;
+    try self.key_changes.append(allocator, .{ .id = id, .key = owned });
+    if (key == null) {
+        errdefer _ = self.key_changes.pop();
+        try self.doc_freed.append(allocator, id);
+    } else if (id >= self.doc_len) {
+        // loading, ids come from storage
+        self.doc_len = id + 1;
     }
 }
 
@@ -337,9 +388,11 @@ pub fn finish(self: *Transition) !void {
     }
 
     const new_slots = try slots.finish(tx);
+    const new_keys = try self.buildKeys();
 
     // so that commit can't fail
     try self.state.free.ensureUnusedCapacity(allocator, self.freed.items.len);
+    try self.state.doc_free.ensureUnusedCapacity(allocator, self.doc_freed.items.len);
 
     const header = try self.state.pool.get();
     header.* = .{
@@ -351,6 +404,8 @@ pub fn finish(self: *Transition) !void {
         .slot_len = self.slot_len,
         .forward = new_forward,
         .sorts = sorts,
+        .keys = new_keys,
+        .doc_len = self.doc_len,
     };
     self.next = header;
 }
@@ -366,12 +421,42 @@ pub fn commit(self: *Transition) *Snapshot {
     free.shrinkRetainingCapacity(free.items.len - self.taken);
     free.appendSliceAssumeCapacity(self.freed.items);
 
+    const doc_free = &self.state.doc_free;
+    doc_free.shrinkRetainingCapacity(doc_free.items.len - self.doc_taken);
+    doc_free.appendSliceAssumeCapacity(self.doc_freed.items);
+
     self.tx.fresh.deinit(self.allocator);
     // Nothing reads this until the old generation is reclaimed, which can't
     // happen before the caller publishes next and releases the old one.
     @constCast(self.old).garbage = self.tx.replaced;
     self.tx.replaced = .{};
     return next;
+}
+
+fn buildKeys(self: *Transition) !Snapshot.Keys {
+    const old = self.old.keys;
+    if (self.key_changes.items.len == 0) {
+        return old;
+    }
+    const allocator = self.allocator;
+    const tx = &self.tx;
+
+    var keys: Snapshot.Keys.Editor = try .init(allocator, old);
+    defer keys.deinit(allocator);
+
+    for (self.key_changes.items) |kc| {
+        const ptr = try keys.ptr(tx, kc.id);
+        if (ptr.*) |existing| {
+            try tx.dropped(existing);
+            ptr.* = null;
+        }
+        if (kc.key) |key| {
+            const doc_key = try Snapshot.DocKey.create(allocator, key);
+            try tx.created(doc_key);
+            ptr.* = doc_key;
+        }
+    }
+    return keys.finish(tx);
 }
 
 // Ids freed by this transition aren't reused by it: the old slot can still

@@ -19,6 +19,17 @@ pub const Facet = extern struct {
     value: String,
 };
 
+// How documents are identified. Fixed when the database is created.
+pub const IdMode = enum(u8) {
+    // The caller's u32 is the document id.
+    raw = 0,
+    // The caller's id is an opaque key (1..max_key_len bytes), mapped to a
+    // dense internal id
+    mapped = 1,
+};
+
+pub const max_key_len = 512;
+
 pub const Facets = extern struct {
     len: u32,
     ptr: [*]const Facet,

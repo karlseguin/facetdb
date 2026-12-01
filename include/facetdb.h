@@ -29,6 +29,21 @@ typedef struct {
 	facetdb_string value;
 } facetdb_facet;
 
+// How documents are identified. Fixed when the database is created and re-opening
+// it in another mode is an error (IdModeMismatch).
+enum {
+	// The caller's uint32_t is the document id. Best for dense ids since holes
+	// cost memory. Use facetdb_insert, facetdb_patch and facetdb_delete.
+	FACETDB_ID_RAW = 0,
+	// Documents are identified by an opaque key of 1 to FACETDB_MAX_KEY_LEN
+	// bytes, mapped to a dense internal id that's reused once the document is
+	// deleted. Use facetdb_insert_key, facetdb_patch_key and
+	// facetdb_delete_key; results have keys.
+	FACETDB_ID_MAPPED = 1,
+};
+
+#define FACETDB_MAX_KEY_LEN 512
+
 typedef struct {
 	const char *db_path; // null-terminated, created if missing
 	char hierarchy_sep;  // 0 for none, e.g. '/' makes "tea/green" a child of "tea"
@@ -36,6 +51,7 @@ typedef struct {
 	// and queries can sort by them.
 	const facetdb_string *sort_fields;
 	uint32_t sort_fields_len;
+	uint8_t id_mode; // FACETDB_ID_*
 } facetdb_config;
 
 // Values within a clause are OR'd, clauses are AND'd.
@@ -64,7 +80,9 @@ typedef struct {
 typedef struct {
 	uint32_t limit; // 0 to only get the total and facets
 	uint32_t offset;
-	facetdb_string sort_field; // one of the config's sort_fields, len 0 for doc id order
+	// One of the config's sort_fields, len 0 for doc id order. Ties are in doc
+	// id order (in FACETDB_ID_MAPPED, the internal ids': not the keys').
+	facetdb_string sort_field;
 	uint8_t sort_desc;
 	const facetdb_clause *clauses;
 	uint32_t clauses_len;
@@ -88,8 +106,10 @@ typedef struct {
 typedef struct {
 	uint32_t total; // number of matching documents
 	uint64_t generation;
-	const uint32_t *docs;
+	const uint32_t *docs; // FACETDB_ID_RAW (docs_len is 0 otherwise)
 	uint32_t docs_len;
+	const facetdb_string *keys; // FACETDB_ID_MAPPED (keys_len is 0 otherwise)
+	uint32_t keys_len;
 	const facetdb_panel *panels; // one per facetdb_query.facets, in the same order
 	uint32_t panels_len;
 	void *handle; // private
@@ -125,6 +145,14 @@ int facetdb_patch(facetdb_database *db, uint32_t id,
 	const facetdb_facet *add, uint32_t add_len,
 	const facetdb_facet *remove, uint32_t remove_len);
 int facetdb_delete(facetdb_database *db, uint32_t id);
+
+// facetdb_insert, facetdb_patch and facetdb_delete for FACETDB_ID_MAPPED.
+// A key is 1 to FACETDB_MAX_KEY_LEN bytes (InvalidKey, KeyTooLong).
+int facetdb_insert_key(facetdb_database *db, facetdb_string key, const facetdb_facet *facets, uint32_t len);
+int facetdb_patch_key(facetdb_database *db, facetdb_string key,
+	const facetdb_facet *add, uint32_t add_len,
+	const facetdb_facet *remove, uint32_t remove_len);
+int facetdb_delete_key(facetdb_database *db, facetdb_string key);
 // Applies everything queued and publishes a new snapshot.
 int facetdb_update(facetdb_database *db);
 

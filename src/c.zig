@@ -20,6 +20,7 @@ const Config = extern struct {
     hierarchy_sep: u8,
     sort_fields: [*]const String,
     sort_fields_len: u32,
+    id_mode: u8, // fdb.IdMode
 };
 
 const Clause = extern struct {
@@ -66,6 +67,8 @@ const Result = extern struct {
     generation: u64,
     docs: [*]const u32,
     docs_len: u32,
+    keys: [*]const String,
+    keys_len: u32,
     panels: [*]const Panel,
     panels_len: u32,
     handle: ?*Query.Result,
@@ -123,6 +126,7 @@ fn open(config: *const Config) !*Database {
         .db_path = std.mem.span(config.db_path),
         .hierarchy_sep = config.hierarchy_sep,
         .sort_fields = sort_fields,
+        .id_mode = std.enums.fromInt(fdb.IdMode, config.id_mode) orelse return error.InvalidIdMode,
     });
 }
 
@@ -155,6 +159,28 @@ export fn facetdb_patch(
 
 export fn facetdb_delete(db: *Database, id: u32) c_int {
     db.deleteDocument(id) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_insert_key(db: *Database, key: String, list: ?[*]const fdb.Facet, len: u32) c_int {
+    db.insertKeyed(slice(key), toFacets(list, len)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_patch_key(
+    db: *Database,
+    key: String,
+    add: ?[*]const fdb.Facet,
+    add_len: u32,
+    remove: ?[*]const fdb.Facet,
+    remove_len: u32,
+) c_int {
+    db.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_delete_key(db: *Database, key: String) c_int {
+    db.deleteKeyed(slice(key)) catch |err| return code(err);
     return 0;
 }
 
@@ -223,11 +249,21 @@ fn query(db: *Database, qc: *const QueryC) !Result {
         };
     }
 
+    // In mapped id mode, docs are internal ids: only the keys mean anything
+    // to the caller.
+    const mapped = db.idMode() == .mapped;
+    const keys = try arena.alloc(String, handle.keys.len);
+    for (keys, handle.keys) |*k, key| {
+        k.* = string(key);
+    }
+
     return .{
         .total = handle.total,
         .generation = handle.generation,
         .docs = handle.docs.ptr,
-        .docs_len = @intCast(handle.docs.len),
+        .docs_len = if (mapped) 0 else @intCast(handle.docs.len),
+        .keys = keys.ptr,
+        .keys_len = @intCast(keys.len),
         .panels = panels.ptr,
         .panels_len = @intCast(panels.len),
         .handle = handle,

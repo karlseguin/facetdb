@@ -12,11 +12,43 @@ const Allocator = std.mem.Allocator;
 const CIterator = *c.tidesdb_iter_t;
 
 const meta_pending_key = "p";
+const meta_id_mode_key = "i";
 
-// The pending queue is a log wher several changes to the same document can be
-// queued between updates. A key is the document id + a sequence, so that the
-// changes can be applied inorder.
-const pending_key_len = 12;
+// The pending queue is a log where several changes to the same document can be
+// queued between updates. The key is the DocRef + u64 sequence, allowing changes
+// to be applied in order.
+const seq_len = 8;
+
+// How a pending key identifies its document:
+// The key for a pending document. When IdMode == .raw, it's the u32 id. When
+// IdMode == .mapped, it's the u16 length + external id.
+pub const DocRef = struct {
+    buf: [2 + fdb.max_key_len]u8 = undefined,
+    len: usize = 0,
+
+    pub fn fromId(id: u32) DocRef {
+        var self: DocRef = .{ .len = 4 };
+        self.buf[0..4].* = @bitCast(id);
+        return self;
+    }
+
+    pub fn fromKey(key: []const u8) !DocRef {
+        if (key.len == 0) {
+            return error.InvalidKey;
+        }
+        if (key.len > fdb.max_key_len) {
+            return error.KeyTooLong;
+        }
+        var self: DocRef = .{ .len = 2 + key.len };
+        std.mem.writeInt(u16, self.buf[0..2], @intCast(key.len), .big);
+        @memcpy(self.buf[2..][0..key.len], key);
+        return self;
+    }
+
+    pub fn slice(self: *const DocRef) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
 
 // Always the first part of a change
 const Op = enum(u8) {
@@ -28,6 +60,7 @@ const Op = enum(u8) {
 const Storage = @This();
 
 io: Io,
+id_mode: fdb.IdMode,
 db: *c.tidesdb_t,
 doc_cf: *c.tidesdb_column_family_t,
 meta_cf: *c.tidesdb_column_family_t,
@@ -38,7 +71,7 @@ pending_seq: std.atomic.Value(u64),
 pending_queued_cf: *c.tidesdb_column_family_t,
 pending_upgrade_cf: *c.tidesdb_column_family_t,
 
-pub fn init(io: Io, path: [:0]const u8) !Storage {
+pub fn init(io: Io, path: [:0]const u8, id_mode: fdb.IdMode) !Storage {
     const db = blk: {
         var config = c.tidesdb_default_config();
         config.db_path = @constCast(path.ptr);
@@ -71,6 +104,7 @@ pub fn init(io: Io, path: [:0]const u8) !Storage {
     var self: Storage = .{
         .io = io,
         .db = db,
+        .id_mode = id_mode,
         .doc_cf = doc_cf,
         .meta_cf = meta_cf,
         .pending_mutex = .init,
@@ -80,6 +114,8 @@ pub fn init(io: Io, path: [:0]const u8) !Storage {
         .pending_upgrade_cf = pending_upgrade_cf,
     };
 
+    try self.checkIdMode();
+
     // Whatever is still pending was queued before this sequence.
     var seq: u64 = 0;
     for ([_]*c.tidesdb_column_family_t{ pending_queued_cf, pending_upgrade_cf }) |cf| {
@@ -88,21 +124,93 @@ pub fn init(io: Io, path: [:0]const u8) !Storage {
         while (it.next()) {
             const key = try it.key();
             defer free(key.ptr);
-            if (key.len != pending_key_len) {
-                return error.InvalidData;
-            }
-            seq = @max(seq, std.mem.readInt(u64, key[4..12], .big) + 1);
+            _ = try self.pendingDocRef(key);
+            seq = @max(seq, std.mem.readInt(u64, key[key.len - seq_len ..][0..seq_len], .big) + 1);
         }
     }
     self.pending_seq = .init(seq);
     return self;
 }
 
+// Once set, the id mode can't change. So we record it in the database and
+// enforce it on re-open.
+fn checkIdMode(self: *const Storage) !void {
+    if (try self.get(self.meta_cf, meta_id_mode_key)) |stored| {
+        defer c.tidesdb_free(stored.ptr);
+        if (stored.len != 1) {
+            return error.InvalidData;
+        }
+        if (stored[0] != @backingInt(self.id_mode)) {
+            return error.IdModeMismatch;
+        }
+        return;
+    }
+
+    for ([_]*c.tidesdb_column_family_t{ self.doc_cf, self.pending_queued_cf, self.pending_upgrade_cf }) |cf| {
+        var it = try self.iterator(cf);
+        defer it.deinit();
+        if (it.hasEntries() and self.id_mode != .raw) {
+            return error.IdModeMismatch;
+        }
+    }
+    try self.put(self.meta_cf, meta_id_mode_key, &[_]u8{@backingInt(self.id_mode)});
+}
+
+// The DocRef part of a pending key.
+fn pendingDocRef(self: *const Storage, key: []const u8) ![]const u8 {
+    const ref_len: usize = switch (self.id_mode) {
+        .raw => 4,
+        .mapped => blk: {
+            if (key.len < 2) {
+                return error.InvalidData;
+            }
+            break :blk 2 + @as(usize, std.mem.readInt(u16, key[0..2], .big));
+        },
+    };
+    if (key.len != ref_len + seq_len) {
+        return error.InvalidData;
+    }
+    return key[0..ref_len];
+}
+
+// What doc_cf is keyed by: the u32 id (raw) or the key (mapped).
+fn docCfKey(self: *const Storage, ref: []const u8) []const u8 {
+    return switch (self.id_mode) {
+        .raw => ref,
+        .mapped => ref[2..],
+    };
+}
+
+pub const StoredDoc = struct {
+    id: u32,
+    facets: FacetKeys,
+};
+
+// A doc_cf entry. Raw: the key is the id, the value the FacetKeys. Mapped:
+// the key is the document's key, the value is its little-endian u32 id
+// followed by the FacetKeys.
+pub fn parseDoc(self: *const Storage, key: []const u8, value: []const u8) !StoredDoc {
+    switch (self.id_mode) {
+        .raw => {
+            if (key.len != 4) {
+                return error.InvalidData;
+            }
+            return .{ .id = @bitCast(key[0..4].*), .facets = .{ .buf = value } };
+        },
+        .mapped => {
+            if (value.len < 4) {
+                return error.InvalidData;
+            }
+            return .{ .id = std.mem.readInt(u32, value[0..4], .little), .facets = .{ .buf = value[4..] } };
+        },
+    }
+}
+
 pub fn deinit(self: *const Storage) void {
     _ = c.tidesdb_close(self.db);
 }
 
-pub fn queueUpsert(self: *Storage, allocator: Allocator, id: u32, facets: fdb.Facets) !void {
+pub fn queueUpsert(self: *Storage, allocator: Allocator, doc: *const DocRef, facets: fdb.Facets) !void {
     const list = facets.ptr[0..facets.len];
     var payload_len: usize = 1;
     for (list) |facet| {
@@ -111,20 +219,20 @@ pub fn queueUpsert(self: *Storage, allocator: Allocator, id: u32, facets: fdb.Fa
     const data = try allocator.alloc(u8, payload_len);
     defer allocator.free(data);
 
-    data[0] = @intFromEnum(Op.replace);
+    data[0] = @backingInt(Op.replace);
     var pos: usize = 1;
     for (list) |facet| {
         pos += writeFacetKey(data[pos..], facet);
     }
-    return self.queue(id, data);
+    return self.queue(doc, data);
 }
 
-pub fn queueDelete(self: *Storage, id: u32) !void {
-    return self.queue(id, &.{@intFromEnum(Op.delete)});
+pub fn queueDelete(self: *Storage, doc: *const DocRef) !void {
+    return self.queue(doc, &.{@backingInt(Op.delete)});
 }
 
 // Removes are applied before adds.
-pub fn queuePatch(self: *Storage, allocator: Allocator, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
+pub fn queuePatch(self: *Storage, allocator: Allocator, doc: *const DocRef, add: fdb.Facets, remove: fdb.Facets) !void {
     const adds = add.ptr[0..add.len];
     const removes = remove.ptr[0..remove.len];
 
@@ -143,7 +251,7 @@ pub fn queuePatch(self: *Storage, allocator: Allocator, id: u32, add: fdb.Facets
     const data = try allocator.alloc(u8, 5 + remove_len + add_len);
     defer allocator.free(data);
 
-    data[0] = @intFromEnum(Op.patch);
+    data[0] = @backingInt(Op.patch);
     std.mem.writeInt(u32, data[1..5], @intCast(remove_len), .little);
     var pos: usize = 5;
     for (removes) |facet| {
@@ -152,19 +260,21 @@ pub fn queuePatch(self: *Storage, allocator: Allocator, id: u32, add: fdb.Facets
     for (adds) |facet| {
         pos += writeFacetKey(data[pos..], facet);
     }
-    return self.queue(id, data);
+    return self.queue(doc, data);
 }
 
-fn queue(self: *Storage, id: u32, data: []const u8) !void {
-    var key: [pending_key_len]u8 = undefined;
-    key[0..4].* = @bitCast(id);
+fn queue(self: *Storage, doc: *const DocRef, data: []const u8) !void {
+    const ref = doc.slice();
+    var buf: [@sizeOf(DocRef) + seq_len]u8 = undefined;
+    @memcpy(buf[0..ref.len], ref);
+    const key = buf[0 .. ref.len + seq_len];
 
     self.pending_mutex.lockSharedUncancelable(self.io);
     defer self.pending_mutex.unlockShared(self.io);
     // Taken with the lock held, so that a change can't end up in a later
     // update than one queued after it.
-    std.mem.writeInt(u64, key[4..12], self.pending_seq.fetchAdd(1, .monotonic), .big);
-    return self.put(self.pending_queued_cf, &key, data);
+    std.mem.writeInt(u64, key[ref.len..][0..seq_len], self.pending_seq.fetchAdd(1, .monotonic), .big);
+    return self.put(self.pending_queued_cf, key, data);
 }
 
 fn facetKeyLen(facet: fdb.Facet) usize {
@@ -191,6 +301,7 @@ pub fn getPendingDocuments(self: *Storage, allocator: Allocator, schema: *const 
             // a previous upgrade failed, we need to re-process pending_upgrade_cf
             return .{
                 .it = it,
+                .storage = self,
                 .schema = schema,
                 .allocator = allocator,
                 .doc_cf = self.doc_cf,
@@ -212,6 +323,7 @@ pub fn getPendingDocuments(self: *Storage, allocator: Allocator, schema: *const 
     }
 
     return .{
+        .storage = self,
         .schema = schema,
         .allocator = allocator,
         .doc_cf = self.doc_cf,
@@ -220,7 +332,7 @@ pub fn getPendingDocuments(self: *Storage, allocator: Allocator, schema: *const 
     };
 }
 
-// Every committed document. Key is the u32 id, value is the encoded FacetKeys.
+// Every committed document, see parseDoc.
 pub fn getDocuments(self: *const Storage) !Iterator {
     return self.iterator(self.doc_cf);
 }
@@ -367,6 +479,7 @@ pub const Iterator = struct {
 // document without any facet left doesn't exist.
 const PendingDocumentIterator = struct {
     it: Iterator,
+    storage: *const Storage,
     allocator: Allocator,
     schema: *const Schema,
     doc_cf: *c.tidesdb_column_family_t,
@@ -380,6 +493,8 @@ const PendingDocumentIterator = struct {
     keys: std.ArrayList([]const u8) = .empty,
     // keys, encoded
     encoded: std.ArrayList(u8) = .empty,
+    // what saveDocument writes, in mapped id mode
+    value: std.ArrayList(u8) = .empty,
 
     // The facets point into the iterator and are valid until the next call
     // to next.
@@ -389,17 +504,23 @@ const PendingDocumentIterator = struct {
         update: Update,
     };
 
+    // key is what the document is stored under (its id or its key), id is
+    // its doc id.
     const Delete = struct {
+        key: []const u8,
         id: u32,
         old_facets: FacetKeys,
     };
 
     const Insert = struct {
-        id: u32,
+        key: []const u8,
+        // null in mapped id mode: the caller assigns one
+        id: ?u32,
         new_facets: FacetKeys,
     };
 
     const Update = struct {
+        key: []const u8,
         id: u32,
         new_facets: FacetKeys,
         old_facets: FacetKeys,
@@ -410,6 +531,7 @@ const PendingDocumentIterator = struct {
         self.held.deinit(self.allocator);
         self.keys.deinit(self.allocator);
         self.encoded.deinit(self.allocator);
+        self.value.deinit(self.allocator);
         self.it.deinit();
     }
 
@@ -446,20 +568,18 @@ const PendingDocumentIterator = struct {
 
             const first_key = try self.it.key();
             try self.hold(first_key);
-            if (first_key.len != pending_key_len) {
-                return error.InvalidData;
-            }
-            const id_buf = first_key[0..4];
-            const id: u32 = @bitCast(id_buf.*);
+            const ref = try self.storage.pendingDocRef(first_key);
+            const doc_key = self.storage.docCfKey(ref);
 
-            const existing: ?[]u8 = try getTxn(self.it.txn, self.doc_cf, id_buf);
-            if (existing) |e| {
-                try self.hold(e);
-            }
+            const existing: ?StoredDoc = blk: {
+                const raw = try getTxn(self.it.txn, self.doc_cf, doc_key) orelse break :blk null;
+                try self.hold(raw);
+                break :blk try self.storage.parseDoc(doc_key, raw);
+            };
 
             self.keys.clearRetainingCapacity();
             if (existing) |e| {
-                var facets: FacetKeys = .{ .buf = e };
+                var facets = e.facets;
                 while (try facets.next()) |key| {
                     try self.keys.append(self.allocator, key);
                 }
@@ -472,7 +592,7 @@ const PendingDocumentIterator = struct {
                     break;
                 }
                 const key = try self.it.key();
-                if (key.len != pending_key_len or std.mem.eql(u8, key[0..4], id_buf) == false) {
+                if (key.len != first_key.len or std.mem.startsWith(u8, key, ref) == false) {
                     // the next document's, leave it for the next call
                     free(key.ptr);
                     self.it.started = false;
@@ -493,12 +613,16 @@ const PendingDocumentIterator = struct {
 
             if (existing) |e| {
                 if (new_facets.buf.len == 0) {
-                    return .{ .delete = .{ .id = id, .old_facets = .{ .buf = e } } };
+                    return .{ .delete = .{ .key = doc_key, .id = e.id, .old_facets = e.facets } };
                 }
-                return .{ .update = .{ .id = id, .new_facets = new_facets, .old_facets = .{ .buf = e } } };
+                return .{ .update = .{ .key = doc_key, .id = e.id, .new_facets = new_facets, .old_facets = e.facets } };
             }
             if (new_facets.buf.len != 0) {
-                return .{ .insert = .{ .id = id, .new_facets = new_facets } };
+                const id: ?u32 = switch (self.storage.id_mode) {
+                    .raw => @bitCast(doc_key[0..4].*),
+                    .mapped => null,
+                };
+                return .{ .insert = .{ .key = doc_key, .id = id, .new_facets = new_facets } };
             }
             // didn't exist and still doesn't
             self.release();
@@ -610,14 +734,25 @@ const PendingDocumentIterator = struct {
         }
     }
 
-    pub fn deleteDocument(self: *const PendingDocumentIterator, id: u32) !void {
-        const id_buf: [4]u8 = @bitCast(id);
-        try check(c.tidesdb_txn_delete(self.it.txn, self.doc_cf, &id_buf, 4));
+    // key is an Action's
+    pub fn deleteDocument(self: *const PendingDocumentIterator, key: []const u8) !void {
+        try check(c.tidesdb_txn_delete(self.it.txn, self.doc_cf, key.ptr, key.len));
     }
 
-    pub fn saveDocument(self: *const PendingDocumentIterator, id: u32, facets: FacetKeys) !void {
-        const id_buf: [4]u8 = @bitCast(id);
-        try check(c.tidesdb_txn_put(self.it.txn, self.doc_cf, &id_buf, 4, facets.buf.ptr, facets.buf.len, 0));
+    // key is an Action's, id the document's doc id (see parseDoc)
+    pub fn saveDocument(self: *PendingDocumentIterator, key: []const u8, id: u32, facets: FacetKeys) !void {
+        const value = switch (self.storage.id_mode) {
+            .raw => facets.buf,
+            .mapped => blk: {
+                self.value.clearRetainingCapacity();
+                var id_buf: [4]u8 = undefined;
+                std.mem.writeInt(u32, &id_buf, id, .little);
+                try self.value.appendSlice(self.allocator, &id_buf);
+                try self.value.appendSlice(self.allocator, facets.buf);
+                break :blk self.value.items;
+            },
+        };
+        try check(c.tidesdb_txn_put(self.it.txn, self.doc_cf, key.ptr, key.len, value.ptr, value.len, 0));
     }
 
     pub fn finish(self: *const PendingDocumentIterator) !void {

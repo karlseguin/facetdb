@@ -157,6 +157,27 @@ fn docId(slot: usize) u32 {
     return @intCast(if (slot < 300) slot else 5000 + (slot - 300) * 37);
 }
 
+// slot => doc id. Raw ids are docId, mapped ones are whatever the database
+// assigned (none for a slot without a document).
+const Ids = [doc_slots]u32;
+
+const raw_ids: Ids = blk: {
+    var ids: Ids = undefined;
+    for (&ids, 0..) |*id, slot| id.* = docId(slot);
+    break :blk ids;
+};
+
+// A slot's key in the mapped id mode. Some have bytes that a C string or a
+// length prefix could get wrong, and some are a prefix of another.
+fn docKey(buf: []u8, slot: usize) []const u8 {
+    return switch (slot % 5) {
+        0 => std.fmt.bufPrint(buf, "\x00k{d}\x00", .{slot}),
+        1 => std.fmt.bufPrint(buf, "{d}", .{slot}),
+        2 => std.fmt.bufPrint(buf, "{d}\x00", .{slot}),
+        else => std.fmt.bufPrint(buf, "doc-{d}-{s}", .{ slot, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }),
+    } catch unreachable;
+}
+
 const ModelDoc = struct {
     exists: bool = false,
     mask: Mask = .empty,
@@ -267,7 +288,7 @@ fn randomChanges(src: Source, u: *const Universe, model: *const Model, buf: *[do
 // ---------------------------------------------------------------------------
 // A Snapshot must be exactly what the model says.
 // ---------------------------------------------------------------------------
-fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe) !void {
+fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe, ids_: *const Ids) !void {
     var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -279,13 +300,16 @@ fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe) !v
     var postings: u64 = 0;
     for (model.docs, 0..) |doc, slot| {
         if (doc.exists == false) continue;
-        try all.append(arena, docId(slot));
+        try all.append(arena, ids_[slot]);
         var it = doc.mask.iterator(.{});
         while (it.next()) |k| {
-            try expected[k].append(arena, docId(slot));
+            try expected[k].append(arena, ids_[slot]);
             postings += 1;
         }
     }
+    // in id order (mapped ids aren't in slot order)
+    std.mem.sortUnstable(u32, all.items, {}, std.sort.asc(u32));
+    for (expected) |list| std.mem.sortUnstable(u32, list.items, {}, std.sort.asc(u32));
     try expectSet(snapshot.all, all.items);
     try testing.expectEqual(all.items.len, snapshot.docCount());
 
@@ -359,7 +383,7 @@ fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe) !v
 
     // ---- forward ----
     for (model.docs, 0..) |doc, slot| {
-        const ids = snapshot.forward.get(docId(slot));
+        const ids = snapshot.forward.get(ids_[slot]);
         if (doc.exists == false) {
             try testing.expectEqual(0, ids.len);
             continue;
@@ -368,7 +392,7 @@ fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe) !v
         var it = doc.mask.iterator(.{});
         while (it.next()) |k| {
             errdefer {
-                std.debug.print("doc {d}: {s} ({d}) isn't in", .{ docId(slot), u.keys[k], snapshot.find(u.keys[k]).? });
+                std.debug.print("doc {d}: {s} ({d}) isn't in", .{ ids_[slot], u.keys[k], snapshot.find(u.keys[k]).? });
                 for (ids) |id| std.debug.print(" {d}={s}", .{ id, if (snapshot.slots.get(id).set) |x| x.name() else "(none)" });
                 std.debug.print(" gen={d}\n", .{snapshot.generation});
             }
@@ -385,9 +409,9 @@ fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe) !v
         var entries: std.ArrayList(SortEntry) = .empty;
         for (model.docs, 0..) |doc, slot| {
             const value = if (doc.exists) doc.values[field] else Sorted.missing;
-            try testing.expectEqual(@as(u64, @bitCast(value)), @as(u64, @bitCast(sorted.get(docId(slot)))));
+            try testing.expectEqual(@as(u64, @bitCast(value)), @as(u64, @bitCast(sorted.get(ids_[slot]))));
             if (Sorted.isMissing(value) == false) {
-                try entries.append(arena, .{ .value = value, .doc = docId(slot) });
+                try entries.append(arena, .{ .value = value, .doc = ids_[slot] });
             }
         }
         std.mem.sortUnstable(SortEntry, entries.items, false, SortEntry.before);
@@ -415,6 +439,7 @@ fn expectNoLostSlots(snapshot: *const Snapshot, state: *const Transition.State) 
 const SortEntry = struct {
     value: f64,
     doc: u32,
+    slot: usize = 0,
 
     // Without a value is last, by id. Descending is the exact reverse of
     // ascending for the ones with a value.
@@ -507,7 +532,7 @@ fn matchesClauses(u: *const Universe, doc: ModelDoc, clauses: []const Query.Clau
     return true;
 }
 
-fn checkQuery(q: Query, result: *const Query.Result, model: *const Model, u: *const Universe) !void {
+fn checkQuery(q: Query, result: *const Query.Result, model: *const Model, u: *const Universe, ids_: *const Ids) !void {
     var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -519,7 +544,7 @@ fn checkQuery(q: Query, result: *const Query.Result, model: *const Model, u: *co
         if (try matchesClauses(u, doc, q.clauses, null)) {
             // without a sort, it's by id
             const value: f64 = if (field) |f| doc.values[f] else 0;
-            try matches.append(arena, .{ .doc = docId(slot), .value = value });
+            try matches.append(arena, .{ .doc = ids_[slot], .value = value, .slot = slot });
         }
     }
     try testing.expectEqual(matches.items.len, result.total);
@@ -530,6 +555,13 @@ fn checkQuery(q: Query, result: *const Query.Result, model: *const Model, u: *co
     try testing.expectEqual(end - start, result.docs.len);
     for (matches.items[start..end], result.docs) |entry, doc| {
         try testing.expectEqual(entry.doc, doc);
+    }
+    if (result.keys.len != 0) {
+        try testing.expectEqual(result.docs.len, result.keys.len);
+        var buf: [64]u8 = undefined;
+        for (matches.items[start..end], result.keys) |entry, key| {
+            try testing.expectEqual(docKey(&buf, entry.slot), key);
+        }
     }
 
     // ---- facets ----
@@ -710,7 +742,7 @@ fn runModel(src: Source, steps: usize) !void {
         } else {
             try harness.apply(changes, .commit);
         }
-        try verify(harness.current.get(), &harness.model, &u);
+        try verify(harness.current.get(), &harness.model, &u, &raw_ids);
         try expectNoLostSlots(harness.current.get(), &harness.state);
 
         for (0..3) |_| {
@@ -731,7 +763,7 @@ fn runModel(src: Source, steps: usize) !void {
 
             var result = try harness.query(testing.allocator, q);
             defer result.deinit();
-            try checkQuery(q, &result, &harness.model, &u);
+            try checkQuery(q, &result, &harness.model, &u, &raw_ids);
         }
 
         // old generations stay exactly as they were
@@ -741,7 +773,7 @@ fn runModel(src: Source, steps: usize) !void {
         if (held.items.len != 0 and (held.items.len > 4 or src.chance(20))) {
             const h = held.swapRemove(src.below(@intCast(held.items.len)));
             defer h.snapshot.release();
-            try verify(h.snapshot, &h.model, &u);
+            try verify(h.snapshot, &h.model, &u, &raw_ids);
         }
     }
 }
@@ -857,7 +889,7 @@ test "concurrent queries and updates" {
     for (readers) |reader| {
         try testing.expectEqual(false, reader.failed);
     }
-    try verify(harness.current.get(), &harness.model, &u);
+    try verify(harness.current.get(), &harness.model, &u, &raw_ids);
 }
 
 // ---------------------------------------------------------------------------
@@ -867,28 +899,34 @@ const TestDb = struct {
     tmp: std.testing.TmpDir,
     path: [:0]u8,
     db: *fdb.Database,
+    id_mode: fdb.IdMode,
 
     const config_sort_fields = sort_fields;
 
     fn init() !TestDb {
+        return initMode(.raw);
+    }
+
+    fn initMode(id_mode: fdb.IdMode) !TestDb {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path}, 0);
         errdefer testing.allocator.free(path);
-        return .{ .tmp = tmp, .path = path, .db = try open(path) };
+        return .{ .tmp = tmp, .path = path, .id_mode = id_mode, .db = try open(path, id_mode) };
     }
 
-    fn open(path: [:0]const u8) !*fdb.Database {
+    fn open(path: [:0]const u8, id_mode: fdb.IdMode) !*fdb.Database {
         return fdb.Database.init(std.testing.io, testing.allocator, .{
             .db_path = path,
             .hierarchy_sep = sep,
             .sort_fields = &sort_fields,
+            .id_mode = id_mode,
         });
     }
 
     fn reopen(self: *TestDb) !void {
         self.db.deinit();
-        self.db = try open(self.path);
+        self.db = try open(self.path, self.id_mode);
     }
 
     fn deinit(self: *TestDb) void {
@@ -906,7 +944,77 @@ const TestDb = struct {
         }
         try self.db.insertDocument(id, .{ .len = @intCast(facets.len), .ptr = &list });
     }
+
+    // insert, in the mapped id mode
+    fn insertKeyed(self: *TestDb, key: []const u8, facets: []const []const u8) !void {
+        var list: [16]fdb.Facet = undefined;
+        for (facets, list[0..facets.len]) |facet, *f| {
+            const colon = std.mem.indexOfScalar(u8, facet, ':').?;
+            f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
+        }
+        try self.db.insertKeyed(key, .{ .len = @intCast(facets.len), .ptr = &list });
+    }
 };
+
+// What a model slot's document is queued as, in either id mode.
+fn queueInsert(db: *fdb.Database, slot: usize, facets: fdb.Facets) !void {
+    var buf: [64]u8 = undefined;
+    return switch (db.idMode()) {
+        .raw => db.insertDocument(docId(slot), facets),
+        .mapped => db.insertKeyed(docKey(&buf, slot), facets),
+    };
+}
+
+fn queueDelete(db: *fdb.Database, slot: usize) !void {
+    var buf: [64]u8 = undefined;
+    return switch (db.idMode()) {
+        .raw => db.deleteDocument(docId(slot)),
+        .mapped => db.deleteKeyed(docKey(&buf, slot)),
+    };
+}
+
+fn queuePatch(db: *fdb.Database, slot: usize, add: fdb.Facets, remove: fdb.Facets) !void {
+    var buf: [64]u8 = undefined;
+    return switch (db.idMode()) {
+        .raw => db.patchDocument(docId(slot), add, remove),
+        .mapped => db.patchKeyed(docKey(&buf, slot), add, remove),
+    };
+}
+
+// The doc ids the database gave the model's documents. Every key must be a
+// slot's with a document, every such slot must have one, and every doc id
+// below doc_len is either used or waiting to be reused.
+fn mappedIds(snapshot: *const Snapshot, state: *const Transition.State, model: *const Model) !Ids {
+    var slots: std.StringHashMapUnmanaged(usize) = .empty;
+    defer slots.deinit(testing.allocator);
+    var bufs: [doc_slots][64]u8 = undefined;
+    for (0..doc_slots) |slot| {
+        try slots.put(testing.allocator, docKey(&bufs[slot], slot), slot);
+    }
+
+    var ids: Ids = @splat(Snapshot.none);
+    var live: usize = 0;
+    for (0..snapshot.doc_len) |id| {
+        const key = snapshot.docKey(@intCast(id)) orelse continue;
+        const slot = slots.get(key) orelse return error.UnknownKey;
+        try testing.expectEqual(Snapshot.none, ids[slot]);
+        ids[slot] = @intCast(id);
+        live += 1;
+    }
+    for (snapshot.doc_len..snapshot.keys.capacity()) |id| {
+        try testing.expectEqual(null, snapshot.docKey(@intCast(id)));
+    }
+    for (model.docs, ids) |doc, id| {
+        try testing.expectEqual(doc.exists, id != Snapshot.none);
+    }
+
+    try testing.expectEqual(snapshot.doc_len, live + state.doc_free.items.len);
+    for (state.doc_free.items) |id| {
+        try testing.expectEqual(true, id < snapshot.doc_len);
+        try testing.expectEqual(null, snapshot.docKey(id));
+    }
+    return ids;
+}
 
 fn toFacet(name: []const u8, value: []const u8) fdb.Facet {
     return .{
@@ -915,7 +1023,7 @@ fn toFacet(name: []const u8, value: []const u8) fdb.Facet {
     };
 }
 
-fn insertModelDoc(db: *fdb.Database, src: Source, u: *const Universe, id: u32, doc: *const ModelDoc) !void {
+fn insertModelDoc(db: *fdb.Database, src: Source, u: *const Universe, slot: usize, doc: *const ModelDoc) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
@@ -936,11 +1044,11 @@ fn insertModelDoc(db: *fdb.Database, src: Source, u: *const Universe, id: u32, d
             try facets.append(arena.allocator(), toFacet(name, text));
         }
     }
-    try db.insertDocument(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
+    try queueInsert(db, slot, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
 }
 
 // Applies a random patch to the model's document and queues it.
-fn randomPatch(db: *fdb.Database, src: Source, u: *const Universe, doc: *ModelDoc, id: u32) !void {
+fn randomPatch(db: *fdb.Database, src: Source, u: *const Universe, doc: *ModelDoc, slot: usize) !void {
     var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
@@ -996,8 +1104,9 @@ fn randomPatch(db: *fdb.Database, src: Source, u: *const Universe, doc: *ModelDo
         doc.* = .{};
     }
 
-    try db.patchDocument(
-        id,
+    try queuePatch(
+        db,
+        slot,
         .{ .len = @intCast(adds.items.len), .ptr = adds.items.ptr },
         .{ .len = @intCast(removes.items.len), .ptr = removes.items.ptr },
     );
@@ -1013,10 +1122,18 @@ fn oddValue(arena: Allocator, src: Source, value: []const u8) ![]const u8 {
 }
 
 test "database: random updates and reloads against a model" {
+    try runDatabaseModel(.raw);
+}
+
+test "database: random updates and reloads against a model, mapped ids" {
+    try runDatabaseModel(.mapped);
+}
+
+fn runDatabaseModel(id_mode: fdb.IdMode) !void {
     var u: Universe = try .init(testing.allocator);
     defer u.deinit();
 
-    var t: TestDb = try .init();
+    var t: TestDb = try .initMode(id_mode);
     defer t.deinit();
 
     var prng: std.Random.DefaultPrng = .init(7);
@@ -1027,9 +1144,9 @@ test "database: random updates and reloads against a model" {
     for (0..40) |step| {
         for (randomChanges(src, &u, &model, &buf)) |change| {
             if (change.now) |*doc| {
-                try insertModelDoc(t.db, src, &u, docId(change.slot), doc);
+                try insertModelDoc(t.db, src, &u, change.slot, doc);
             } else {
-                try t.db.deleteDocument(docId(change.slot));
+                try queueDelete(t.db, change.slot);
             }
             model.docs[change.slot] = change.now orelse .{};
         }
@@ -1037,7 +1154,7 @@ test "database: random updates and reloads against a model" {
         // patches, on documents that may have just been changed
         for (0..src.below(30)) |_| {
             const slot = src.below(doc_slots);
-            try randomPatch(t.db, src, &u, &model.docs[slot], docId(slot));
+            try randomPatch(t.db, src, &u, &model.docs[slot], slot);
         }
 
         // nothing is visible until update
@@ -1051,8 +1168,17 @@ test "database: random updates and reloads against a model" {
             try t.db.update();
             try t.reopen();
         }
-        try verify(t.db.current.get(), &model, &u);
-        try expectNoLostSlots(t.db.current.get(), &t.db.builder.state);
+        const snapshot = t.db.current.get();
+        const ids = switch (id_mode) {
+            .raw => raw_ids,
+            .mapped => try mappedIds(snapshot, &t.db.builder.state, &model),
+        };
+        try verify(snapshot, &model, &u, &ids);
+        try expectNoLostSlots(snapshot, &t.db.builder.state);
+        if (id_mode == .mapped) {
+            // ids are reused: never more than there have been documents at once
+            try testing.expectEqual(true, snapshot.doc_len <= doc_slots);
+        }
 
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
@@ -1060,7 +1186,7 @@ test "database: random updates and reloads against a model" {
             const q = try randomQuery(src, &u, arena.allocator());
             var result = try t.db.query(testing.allocator, q);
             defer result.deinit();
-            try checkQuery(q, &result, &model, &u);
+            try checkQuery(q, &result, &model, &u, &ids);
         }
     }
 }
@@ -1316,4 +1442,109 @@ test "database: patches" {
     try testing.expectError(error.InvalidSortValue, patch(t.db, 1, .{ .add = &.{"price:cheap"} }));
     // a sort field's value is only checked when added
     try patch(t.db, 1, .{ .remove = &.{"price:cheap"} });
+}
+
+fn expectKeys(db: *fdb.Database, q: Query, expected: []const []const u8) !void {
+    var result = try db.query(testing.allocator, q);
+    defer result.deinit();
+    try testing.expectEqual(expected, result.keys);
+}
+
+// the doc id a key has
+fn docIdOf(db: *fdb.Database, key: []const u8) ?u32 {
+    const snapshot = db.current.get();
+    for (0..snapshot.doc_len) |id| {
+        const k = snapshot.docKey(@intCast(id)) orelse continue;
+        if (std.mem.eql(u8, k, key)) return @intCast(id);
+    }
+    return null;
+}
+
+test "database: mapped ids" {
+    var t: TestDb = try .initMode(.mapped);
+    defer t.deinit();
+
+    try t.insertKeyed("tea-1", &.{ "store:us", "price:12" });
+    try t.insertKeyed("tea-10", &.{ "store:us", "price:3" });
+    try t.insertKeyed("coffee", &.{ "store:sg", "price:8" });
+    try t.db.update();
+    try expectKeys(t.db, .{ .limit = 10, .sort = .{ .field = "price" } }, &.{ "tea-10", "coffee", "tea-1" });
+    try expectKeys(t.db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"us"} }}, .sort = .{ .field = "price", .desc = true } }, &.{ "tea-1", "tea-10" });
+    try testing.expectEqual(3, t.db.current.get().doc_len);
+
+    // a key isn't a prefix of a longer one
+    try t.db.patchKeyed("tea-1", .{ .len = 1, .ptr = &.{toFacet("price", "1")} }, .{ .len = 0, .ptr = &.{} });
+    try t.db.update();
+    try expectKeys(t.db, .{ .limit = 10, .sort = .{ .field = "price" } }, &.{ "tea-1", "tea-10", "coffee" });
+
+    // a freed id isn't reused by the update that frees it...
+    const coffee = docIdOf(t.db, "coffee").?;
+    try t.db.deleteKeyed("coffee");
+    try t.insertKeyed("cocoa", &.{"store:sg"});
+    try t.db.update();
+    try testing.expectEqual(4, t.db.current.get().doc_len);
+    try testing.expectEqual(null, docIdOf(t.db, "coffee"));
+    try expectKeys(t.db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"sg"} }} }, &.{"cocoa"});
+
+    // ...but by the next
+    try t.insertKeyed("mate", &.{"store:ar"});
+    try t.db.update();
+    try testing.expectEqual(4, t.db.current.get().doc_len);
+    try testing.expectEqual(coffee, docIdOf(t.db, "mate").?);
+
+    // re-inserting a document keeps its id
+    const tea = docIdOf(t.db, "tea-10").?;
+    try t.insertKeyed("tea-10", &.{"store:ca"});
+    try t.db.update();
+    try testing.expectEqual(tea, docIdOf(t.db, "tea-10").?);
+
+    // the free ids are rebuilt on load
+    const cocoa = docIdOf(t.db, "cocoa").?;
+    try t.db.deleteKeyed("cocoa");
+    try t.db.update();
+    try t.reopen();
+    try expectKeys(t.db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"us"} }} }, &.{"tea-1"});
+    try expectKeys(t.db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"ca"} }} }, &.{"tea-10"});
+    try expectKeys(t.db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"sg"} }} }, &.{});
+    try expectKeys(t.db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"ar"} }} }, &.{"mate"});
+    try t.insertKeyed("chai", &.{"store:in"});
+    try t.db.update();
+    try testing.expectEqual(cocoa, docIdOf(t.db, "chai").?);
+    try testing.expectEqual(4, t.db.current.get().doc_len);
+
+    // keys
+    var long: [fdb.max_key_len + 1]u8 = @splat('k');
+    try testing.expectError(error.KeyTooLong, t.insertKeyed(&long, &.{"store:us"}));
+    try testing.expectError(error.InvalidKey, t.insertKeyed("", &.{"store:us"}));
+    try t.insertKeyed(long[0..fdb.max_key_len], &.{"store:jp"});
+    try t.db.update();
+    try expectKeys(t.db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"jp"} }} }, &.{long[0..fdb.max_key_len]});
+
+    // the other mode's functions
+    try testing.expectError(error.WrongIdMode, t.insert(1, &.{"store:us"}));
+    try testing.expectError(error.WrongIdMode, t.db.deleteDocument(1));
+
+    // the mode is the database's
+    t.db.deinit();
+    try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .raw));
+    t.db = try TestDb.open(t.path, .mapped);
+}
+
+test "database: raw ids" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    try testing.expectError(error.WrongIdMode, t.insertKeyed("a", &.{"store:us"}));
+    try testing.expectError(error.WrongIdMode, t.db.deleteKeyed("a"));
+
+    try t.insert(1, &.{"store:us"});
+    try t.db.update();
+    {
+        var result = try t.db.query(testing.allocator, .{ .limit = 10 });
+        defer result.deinit();
+        try testing.expectEqual(0, result.keys.len);
+    }
+
+    t.db.deinit();
+    try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .mapped));
+    t.db = try TestDb.open(t.path, .raw);
 }

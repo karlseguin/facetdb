@@ -19,6 +19,9 @@ pub const forward_page_bits = if (tiny) 2 else 10;
 // Sort values per page (indexed by document id).
 pub const value_page_bits = if (tiny) 2 else 10;
 
+// Document keys per page (mapped id mode, indexed by document id).
+pub const key_page_bits = if (tiny) 2 else 10;
+
 // Document ids per leaf of a sorted index. 1023 makes a leaf 4KB.
 pub const leaf_capacity = if (tiny) 6 else 1023;
 

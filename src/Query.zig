@@ -77,6 +77,8 @@ pub const Panel = struct {
 pub const Result = struct {
     total: u32, // # of matching documents
     docs: []const u32,
+    // Mapped id mode: the key of each of docs (set by the Database)
+    keys: []const []const u8 = &.{},
     facets: []const Panel, // One per Query.facets, in the same order
     generation: u64,
 

@@ -34,6 +34,8 @@ pub fn load(self: *Builder) !void {
     var expanded: Storage.FacetKeys.Expanded = .{};
     defer expanded.deinit(allocator);
 
+    const mapped = db.idMode() == .mapped;
+
     var it = try db.storage.getDocuments();
     defer it.deinit();
 
@@ -52,22 +54,32 @@ pub fn load(self: *Builder) !void {
             }
             const key = try it.key();
             defer Storage.free(key.ptr);
-            if (key.len != 4) {
-                return error.InvalidData;
-            }
-            const id: u32 = @bitCast(key[0..4].*);
 
             const value = try it.value();
             defer Storage.freeValue(value);
 
-            const facets: Storage.FacetKeys = .{ .buf = value };
-            try facets.expand(allocator, &expanded, &db.schema);
-            try transition.change(id, null, expanded.doc());
+            const doc = try db.storage.parseDoc(key, value);
+            try doc.facets.expand(allocator, &expanded, &db.schema);
+            try transition.change(doc.id, null, expanded.doc());
+            if (mapped) {
+                try transition.setKey(doc.id, key);
+            }
         }
 
         if (transition.isEmpty() == false) {
             try transition.finish();
             db.current.publish(transition.commit());
+        }
+    }
+
+    // The doc ids between the ones that were loaded are free, lowest last.
+    const snapshot = db.current.get();
+    const doc_free = &self.state.doc_free;
+    var id = snapshot.doc_len;
+    while (id > 0) {
+        id -= 1;
+        if (snapshot.keys.get(id) == null) {
+            try doc_free.append(allocator, id);
         }
     }
 }
@@ -95,17 +107,26 @@ pub fn update(self: *Builder) !void {
     defer pendings.deinit();
     errdefer pendings.rollback();
 
+    const mapped = db.idMode() == .mapped;
+
     while (try pendings.next()) |action| {
         switch (action) {
             .delete => |change| {
-                try pendings.deleteDocument(change.id);
+                try pendings.deleteDocument(change.key);
                 try change.old_facets.expand(allocator, &old_keys, schema);
                 try transition.change(change.id, old_keys.doc(), null);
+                if (mapped) {
+                    try transition.setKey(change.id, null);
+                }
             },
             .insert => |change| {
-                try pendings.saveDocument(change.id, change.new_facets);
+                const id = change.id orelse transition.allocDoc();
+                try pendings.saveDocument(change.key, id, change.new_facets);
                 try change.new_facets.expand(allocator, &new_keys, schema);
-                try transition.change(change.id, null, new_keys.doc());
+                try transition.change(id, null, new_keys.doc());
+                if (mapped) {
+                    try transition.setKey(id, change.key);
+                }
             },
             .update => |change| {
                 if (std.mem.eql(u8, change.new_facets.buf, change.old_facets.buf)) {
@@ -115,7 +136,7 @@ pub fn update(self: *Builder) !void {
                 try change.old_facets.expand(allocator, &old_keys, schema);
                 try change.new_facets.expand(allocator, &new_keys, schema);
                 try transition.change(change.id, old_keys.doc(), new_keys.doc());
-                try pendings.saveDocument(change.id, change.new_facets);
+                try pendings.saveDocument(change.key, change.id, change.new_facets);
             },
         }
     }
