@@ -27,6 +27,7 @@ pub const Clause = struct {
 };
 
 pub const Facet = struct {
+    // Not an isolated one (Config.isolated): error.IsolatedFacet
     name: []const u8,
     parent: []const u8 = "",
     order: Order = .name,
@@ -106,6 +107,12 @@ pub fn run(q: Query, allocator: Allocator, snapshot: *Snapshot, schema: *const S
         .scratch = scratch.allocator(),
     };
     defer exec.deinit();
+
+    for (q.facets) |facet| {
+        if (schema.isIsolated(facet.name)) {
+            return error.IsolatedFacet;
+        }
+    }
 
     const sorted: ?*const Sorted = blk: {
         const sort = q.sort orelse break :blk null;

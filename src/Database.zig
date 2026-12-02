@@ -34,9 +34,19 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
     var arena: std.heap.ArenaAllocator = .init(allocator);
     errdefer arena.deinit();
 
-    const sort_fields = try arena.allocator().alloc([]const u8, config.sort_fields.len);
+    const aa = arena.allocator();
+
+    const sort_fields = try aa.alloc([]const u8, config.sort_fields.len);
     for (sort_fields, config.sort_fields) |*field, name| {
-        field.* = try arena.allocator().dupe(u8, name);
+        field.* = try aa.dupe(u8, name);
+    }
+
+    const isolated = try aa.alloc([]const u8, config.isolated.len);
+    for (isolated, config.isolated) |*pattern, source| {
+        if (Snapshot.Schema.validPattern(source) == false) {
+            return error.InvalidIsolatedPattern;
+        }
+        pattern.* = try aa.dupe(u8, source);
     }
 
     self.* = .{
@@ -47,6 +57,7 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
         .builder = undefined,
         .current = undefined,
         .schema = .{
+            .isolated = isolated,
             .sort_fields = sort_fields,
             .hierarchy_sep = config.hierarchy_sep,
         },

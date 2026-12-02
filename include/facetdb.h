@@ -63,6 +63,12 @@ typedef struct {
 	// and queries can sort by them.
 	const facetdb_string *sort_fields;
 	uint32_t sort_fields_len;
+	// Facets whose name matches one of these can be filtered on, but not
+	// counted. Asking for their values is an error (IsolatedFacet). They
+	// don't slow down counting other facets. A pattern is a name, or a prefix
+	// ending with '*' ("fav:*"). Anything else is InvalidIsolatedPattern.
+	const facetdb_string *isolated;
+	uint32_t isolated_len;
 	uint8_t id_mode; // FACETDB_ID_*
 	uint8_t sync;    // FACETDB_SYNC_*
 } facetdb_config;

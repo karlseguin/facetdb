@@ -207,18 +207,25 @@ pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
     }
 
     if (changed) {
+        // The forward index is only for counting, which isolated sets are
+        // never part of.
         try self.refs.ensureUnusedCapacity(allocator, new_keys.len);
-        try self.docs.append(allocator, .{
-            .id = id,
-            .start = @intCast(self.refs.items.len),
-            .len = @intCast(new_keys.len),
-        });
+        try self.docs.ensureUnusedCapacity(allocator, 1);
+        const start = self.refs.items.len;
         for (new_keys) |key| {
+            if (self.schema.isIsolatedKey(key)) {
+                continue;
+            }
             // A set that exists and that this document is in keeps its slot.
             // One that doesn't exist has a delta: we just added to it.
             const ref = self.old.find(key) orelse (pending_ref | @as(u32, @intCast(self.deltas.getIndex(key).?)));
             self.refs.appendAssumeCapacity(ref);
         }
+        self.docs.appendAssumeCapacity(.{
+            .id = id,
+            .start = @intCast(start),
+            .len = @intCast(self.refs.items.len - start),
+        });
     }
 
     if (was == null and now != null) {

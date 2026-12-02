@@ -46,6 +46,9 @@ const Source = union(enum) {
 const max_keys = 128;
 const Mask = std.StaticBitSet(max_keys);
 const sort_fields = [_][]const u8{ "price", "rating" };
+// fav.1 and fav.2 by prefix, recs by name
+const isolated = [_][]const u8{ "fav.*", "recs" };
+const test_schema: Snapshot.Schema = .{ .hierarchy_sep = sep, .sort_fields = &sort_fields, .isolated = &isolated };
 const sep = '/';
 
 const Universe = struct {
@@ -56,8 +59,12 @@ const Universe = struct {
     groups: [facet_names.len]Group,
     // every set name, sorted
     keys: [][]const u8,
+    // the keys of isolated facets
+    isolated_keys: Mask,
 
-    const facet_names = [_][]const u8{ "store", "color", "cat", "tag", "brand" };
+    const facet_names = [_][]const u8{ "store", "color", "cat", "tag", "brand", "fav.1", "fav.2", "recs" };
+    // the facets that can be counted
+    const counted = 5;
 
     const Raw = struct {
         name: []const u8,
@@ -97,6 +104,17 @@ const Universe = struct {
                 try raws.append(a, .{ .name = facet_names[g], .value = value, .mask = .empty });
             }
         }
+        const fixed_isolated = [_][]const []const u8{
+            &.{ "x", "x/y", "z" },
+            &.{ "x", "x/y", "z" },
+            &.{ "r1", "r2" },
+        };
+        for (fixed_isolated, counted..) |values, g| {
+            groups[g] = .{ .start = raws.items.len, .len = values.len };
+            for (values) |value| {
+                try raws.append(a, .{ .name = facet_names[g], .value = value, .mask = .empty });
+            }
+        }
 
         // name:a/b/c => name:a, name:a/b, name:a/b/c
         var keys: std.ArrayList([]const u8) = .empty;
@@ -117,7 +135,10 @@ const Universe = struct {
         }.lessThan);
         std.debug.assert(keys.items.len <= max_keys);
 
-        var self: Universe = .{ .arena = arena, .raws = raws.items, .groups = groups, .keys = keys.items };
+        var self: Universe = .{ .arena = arena, .raws = raws.items, .groups = groups, .keys = keys.items, .isolated_keys = .empty };
+        for (self.keys, 0..) |key, k| {
+            if (test_schema.isIsolatedKey(key)) self.isolated_keys.set(k);
+        }
         for (self.raws) |*raw| {
             var end: usize = 0;
             while (end < raw.value.len) {
@@ -212,7 +233,7 @@ const ModelDoc = struct {
         var doc: ModelDoc = .{ .exists = true };
         // exactly one store
         doc.add(u, u.pick(src, 0));
-        for ([_]u32{ 3, 3, 4, 2 }, 1..) |max, group| {
+        for ([_]u32{ 3, 3, 4, 2, 3, 3, 2 }, 1..) |max, group| {
             for (0..src.below(max)) |_| {
                 doc.add(u, u.pick(src, group));
             }
@@ -304,7 +325,8 @@ fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe, id
         var it = doc.mask.iterator(.{});
         while (it.next()) |k| {
             try expected[k].append(arena, ids_[slot]);
-            postings += 1;
+            // isolated sets aren't in the forward index
+            postings += @intFromBool(u.isolated_keys.isSet(k) == false);
         }
     }
     // in id order (mapped ids aren't in slot order)
@@ -388,8 +410,9 @@ fn verify(snapshot: *const Snapshot, model: *const Model, u: *const Universe, id
             try testing.expectEqual(0, ids.len);
             continue;
         }
-        try testing.expectEqual(doc.mask.count(), ids.len);
-        var it = doc.mask.iterator(.{});
+        const counted = doc.mask.differenceWith(u.isolated_keys);
+        try testing.expectEqual(counted.count(), ids.len);
+        var it = counted.iterator(.{});
         while (it.next()) |k| {
             errdefer {
                 std.debug.print("doc {d}: {s} ({d}) isn't in", .{ ids_[slot], u.keys[k], snapshot.find(u.keys[k]).? });
@@ -479,7 +502,8 @@ fn randomQuery(src: Source, u: *const Universe, arena: Allocator) !Query {
 
     const facets = try arena.alloc(Query.Facet, src.below(4));
     for (facets) |*facet| {
-        const group = src.below(names.len);
+        // rarely an isolated one, which fails the query
+        const group = if (src.chance(3)) src.below(names.len) else src.below(Universe.counted);
         facet.* = .{
             .name = if (src.chance(4)) "nope" else names[group],
             .parent = if (group == 2) parents[src.below(parents.len)] else if (src.chance(5)) "nope" else "",
@@ -511,6 +535,13 @@ fn randomQuery(src: Source, u: *const Universe, arena: Allocator) !Query {
             else => .gather,
         },
     };
+}
+
+fn hasIsolatedFacet(q: Query) bool {
+    for (q.facets) |facet| {
+        if (test_schema.isIsolated(facet.name)) return true;
+    }
+    return false;
 }
 
 // Whether the document matches every clause, ignoring the ones for `without`.
@@ -639,7 +670,7 @@ const Harness = struct {
             .allocator = allocator,
             .current = undefined,
             .state = .init(allocator),
-            .schema = .{ .hierarchy_sep = sep, .sort_fields = &sort_fields },
+            .schema = test_schema,
         };
         errdefer self.state.deinit();
         self.current = .init(try Snapshot.initEmpty(&self.state.pool, &self.schema));
@@ -749,6 +780,10 @@ fn runModel(src: Source, steps: usize) !void {
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
             const q = try randomQuery(src, &u, arena.allocator());
+            if (hasIsolatedFacet(q)) {
+                try testing.expectError(error.IsolatedFacet, harness.query(testing.allocator, q));
+                continue;
+            }
 
             if (src.chance(15)) {
                 failing.fail_index = failing.alloc_index + src.below(12);
@@ -920,6 +955,7 @@ const TestDb = struct {
             .db_path = path,
             .hierarchy_sep = sep,
             .sort_fields = &sort_fields,
+            .isolated = &isolated,
             .id_mode = id_mode,
         });
     }
@@ -1184,6 +1220,10 @@ fn runDatabaseModel(id_mode: fdb.IdMode) !void {
         defer arena.deinit();
         for (0..5) |_| {
             const q = try randomQuery(src, &u, arena.allocator());
+            if (hasIsolatedFacet(q)) {
+                try testing.expectError(error.IsolatedFacet, t.db.query(testing.allocator, q));
+                continue;
+            }
             var result = try t.db.query(testing.allocator, q);
             defer result.deinit();
             try checkQuery(q, &result, &model, &u, &ids);
@@ -1528,6 +1568,130 @@ test "database: mapped ids" {
     t.db.deinit();
     try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .raw));
     t.db = try TestDb.open(t.path, .mapped);
+}
+
+test "schema: isolated patterns" {
+    const schema: Snapshot.Schema = .{ .isolated = &.{ "fav:*", "recs", "x*" } };
+    try testing.expectEqual(true, schema.isIsolated("fav:9001"));
+    try testing.expectEqual(true, schema.isIsolated("fav:"));
+    try testing.expectEqual(false, schema.isIsolated("fav"));
+    try testing.expectEqual(true, schema.isIsolated("recs"));
+    try testing.expectEqual(false, schema.isIsolated("recs2"));
+    try testing.expectEqual(false, schema.isIsolated("rec"));
+    try testing.expectEqual(true, schema.isIsolated("x"));
+    try testing.expectEqual(true, schema.isIsolated("xyz"));
+    try testing.expectEqual(false, schema.isIsolated("brand"));
+
+    try testing.expectEqual(true, schema.isIsolatedKey("fav:1\x00tea/green"));
+    try testing.expectEqual(false, schema.isIsolatedKey("brand\x00fav:1"));
+    try testing.expectEqual(false, (Snapshot.Schema{}).isIsolatedKey("fav:1\x00tea"));
+
+    try testing.expectEqual(true, Snapshot.Schema.validPattern("a"));
+    try testing.expectEqual(true, Snapshot.Schema.validPattern("a*"));
+    try testing.expectEqual(true, Snapshot.Schema.validPattern("*"));
+    try testing.expectEqual(false, Snapshot.Schema.validPattern(""));
+    try testing.expectEqual(false, Snapshot.Schema.validPattern("a*b"));
+    try testing.expectEqual(false, Snapshot.Schema.validPattern("**"));
+}
+
+test "database: isolated facets" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+
+    // fav.* and recs are isolated (see TestDb)
+    try t.insert(1, &.{ "store:us", "origin:china", "fav.9001:tea/green", "fav.9002:tea/green", "recs:9001" });
+    try t.insert(2, &.{ "store:us", "origin:japan", "fav.9001:tea/green" });
+    try t.insert(3, &.{ "store:us", "origin:china", "fav.9001:coffee" });
+    try t.insert(4, &.{ "store:us", "origin:china" });
+    try t.db.update();
+
+    {
+        // user 9001's favorite tea from china, with the counts of the rest
+        for ([_]Query.Counting{ .forward, .sets }) |counting| {
+            var result = try t.db.query(testing.allocator, .{
+                .clauses = &.{
+                    .{ .name = "fav.9001", .values = &.{"tea"} },
+                    .{ .name = "origin", .values = &.{"china"} },
+                },
+                .facets = &.{.{ .name = "origin", .disjunctive = false }},
+                .limit = 10,
+                .counting = counting,
+            });
+            defer result.deinit();
+            try testing.expectEqualSlices(u32, &.{1}, result.docs);
+            try expectValues(&.{.{ "china", 1 }}, result.facets[0]);
+        }
+    }
+    {
+        // every favorite of 9001's: the hierarchy still applies
+        var result = try t.db.query(testing.allocator, .{
+            .clauses = &.{.{ .name = "fav.9001", .values = &.{ "tea", "coffee" } }},
+            .facets = &.{.{ .name = "origin", .order = .count }},
+            .limit = 10,
+            .counting = .forward,
+        });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, result.docs);
+        try expectValues(&.{ .{ "china", 2 }, .{ "japan", 1 } }, result.facets[0]);
+    }
+
+    // they can't be counted
+    for ([_][]const u8{ "fav.9001", "fav.", "recs" }) |name| {
+        try testing.expectError(error.IsolatedFacet, t.db.query(testing.allocator, .{ .facets = &.{.{ .name = name }} }));
+    }
+    try testing.expectError(error.IsolatedFacet, t.db.query(testing.allocator, .{
+        .facets = &.{ .{ .name = "origin" }, .{ .name = "fav.9001", .parent = "tea" } },
+    }));
+
+    // but they're listed
+    {
+        var it = try t.db.children("fav.9001", "");
+        defer it.deinit();
+        try testing.expectEqual("coffee", it.next().?.value);
+        try testing.expectEqual("tea", it.next().?.value);
+        try testing.expectEqual(null, it.next());
+    }
+
+    // and they're not in the forward index: doc 1 has store, origin
+    var snapshot = t.db.current.get();
+    try testing.expectEqual(2, snapshot.forward.get(1).len);
+    try testing.expectEqual(8, snapshot.forward.postings);
+
+    // the config can change: they're counted after a reopen without it
+    t.db.deinit();
+    t.db = try fdb.Database.init(std.testing.io, testing.allocator, .{
+        .db_path = t.path,
+        .hierarchy_sep = sep,
+        .sort_fields = &sort_fields,
+    });
+    snapshot = t.db.current.get();
+    try testing.expectEqual(2 + 5, snapshot.forward.get(1).len);
+    {
+        var result = try t.db.query(testing.allocator, .{
+            .clauses = &.{.{ .name = "origin", .values = &.{"china"} }},
+            .facets = &.{.{ .name = "fav.9001" }},
+            .counting = .forward,
+        });
+        defer result.deinit();
+        try expectValues(&.{ .{ "coffee", 1 }, .{ "tea", 1 } }, result.facets[0]);
+    }
+
+    // and back
+    try t.reopen();
+    try testing.expectEqual(8, t.db.current.get().forward.postings);
+}
+
+test "database: invalid isolated patterns" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path}, 0);
+    defer testing.allocator.free(path);
+    for ([_][]const u8{ "", "a*b", "**" }) |pattern| {
+        try testing.expectError(error.InvalidIsolatedPattern, fdb.Database.init(std.testing.io, testing.allocator, .{
+            .db_path = path,
+            .isolated = &.{ "ok", pattern },
+        }));
+    }
 }
 
 test "database: raw ids" {

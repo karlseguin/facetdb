@@ -20,6 +20,8 @@ const Config = extern struct {
     hierarchy_sep: u8,
     sort_fields: [*]const String,
     sort_fields_len: u32,
+    isolated: ?[*]const String, // NULL when isolated_len is 0
+    isolated_len: u32,
     id_mode: u8, // fdb.IdMode
     sync: u8, // Sqlite.Sync
 };
@@ -117,16 +119,26 @@ export fn facetdb_open(config: *const Config, out: **Database) c_int {
 }
 
 fn open(config: *const Config) !*Database {
-    // Database.init dupes the sort field names.
+    // Database.init dupes the sort field names and isolated patterns.
     const sort_fields = try allocator.alloc([]const u8, config.sort_fields_len);
     defer allocator.free(sort_fields);
     for (sort_fields, config.sort_fields[0..config.sort_fields_len]) |*field, s| {
         field.* = slice(s);
     }
+    const isolated = try allocator.alloc([]const u8, config.isolated_len);
+    defer allocator.free(isolated);
+    if (config.isolated) |patterns| {
+        for (isolated, patterns[0..config.isolated_len]) |*pattern, s| {
+            pattern.* = slice(s);
+        }
+    } else if (config.isolated_len != 0) {
+        return error.InvalidArgument;
+    }
     return Database.init(threaded.io(), allocator, .{
         .db_path = std.mem.span(config.db_path),
         .hierarchy_sep = config.hierarchy_sep,
         .sort_fields = sort_fields,
+        .isolated = isolated,
         .id_mode = std.enums.fromInt(fdb.IdMode, config.id_mode) orelse return error.InvalidIdMode,
         .sync = std.enums.fromInt(fdb.Sync, config.sync) orelse return error.InvalidSync,
     });

@@ -50,7 +50,7 @@ pub const none = std.math.maxInt(u32);
 
 pub const Schema = struct {
     hierarchy_sep: u8 = 0,
-    // Facets with these names aren't sets. They value is numeric and can be sorted
+    isolated: []const []const u8 = &.{},
     sort_fields: []const []const u8 = &.{},
 
     pub fn sortField(self: *const Schema, name: []const u8) ?usize {
@@ -60,6 +60,39 @@ pub const Schema = struct {
             }
         }
         return null;
+    }
+
+    pub fn isIsolated(self: *const Schema, name: []const u8) bool {
+        for (self.isolated) |pattern| {
+            if (matches(pattern, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // key is a set's ("name\x00value")
+    pub fn isIsolatedKey(self: *const Schema, key: []const u8) bool {
+        if (self.isolated.len == 0) {
+            return false;
+        }
+        const name_end = std.mem.indexOfScalar(u8, key, 0) orelse key.len;
+        return self.isIsolated(key[0..name_end]);
+    }
+
+    fn matches(pattern: []const u8, name: []const u8) bool {
+        if (pattern[pattern.len - 1] == '*') {
+            return std.mem.startsWith(u8, name, pattern[0 .. pattern.len - 1]);
+        }
+        return std.mem.eql(u8, pattern, name);
+    }
+
+    // Not empty, and '*' only at the end.
+    pub fn validPattern(pattern: []const u8) bool {
+        if (pattern.len == 0) {
+            return false;
+        }
+        return std.mem.indexOfScalar(u8, pattern[0 .. pattern.len - 1], '*') == null;
     }
 };
 
