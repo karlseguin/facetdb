@@ -1548,3 +1548,221 @@ test "database: raw ids" {
     try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .mapped));
     t.db = try TestDb.open(t.path, .raw);
 }
+
+fn facetList(list: []const fdb.Facet) fdb.Facets {
+    return .{ .len = @intCast(list.len), .ptr = list.ptr };
+}
+
+test "database: changes" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const db = t.db;
+
+    const us = [_]fdb.Facet{toFacet("store", "us")};
+    const ca = [_]fdb.Facet{toFacet("store", "ca")};
+    {
+        var changes = db.changes();
+        defer changes.deinit();
+        // in the order they're added, several to the same document
+        try changes.insert(1, facetList(&us));
+        try changes.patch(1, facetList(&ca), facetList(&us));
+        try changes.insert(2, facetList(&us));
+        try changes.delete(2);
+        try changes.insert(3, facetList(&us));
+
+        // a change that fails validation isn't added, the others stay
+        const bad = [_]fdb.Facet{toFacet("price", "cheap")};
+        try testing.expectError(error.InvalidSortValue, changes.insert(4, facetList(&bad)));
+        try testing.expectError(error.WrongIdMode, changes.insertKeyed("a", facetList(&us)));
+        try testing.expectEqual(5, changes.len());
+
+        // nothing is queued until commit
+        try db.update();
+        try expectMissing(db, 1);
+
+        try changes.commit();
+        try testing.expectEqual(0, changes.len());
+        try db.update();
+        try expectFacet(db, 1, "store", &.{"ca"});
+        try expectMissing(db, 2);
+        try expectFacet(db, 3, "store", &.{"us"});
+
+        // it can be reused
+        try changes.delete(3);
+        try changes.commit();
+        try db.update();
+        try expectMissing(db, 3);
+
+        // an empty commit does nothing
+        try changes.commit();
+    }
+
+    {
+        // what isn't committed is discarded, and survives nothing
+        var changes = db.changes();
+        try changes.insert(9, facetList(&us));
+        changes.deinit();
+        try t.reopen();
+        try t.db.update();
+        try expectMissing(t.db, 9);
+    }
+
+    {
+        // what's committed survives a restart, before the update
+        var changes = t.db.changes();
+        defer changes.deinit();
+        try changes.insert(10, facetList(&us));
+        try changes.insert(11, facetList(&ca));
+        try changes.commit();
+    }
+    try t.reopen();
+    try t.db.update();
+    try expectFacet(t.db, 10, "store", &.{"us"});
+    try expectFacet(t.db, 11, "store", &.{"ca"});
+}
+
+test "database: changes, mapped ids" {
+    var t: TestDb = try .initMode(.mapped);
+    defer t.deinit();
+    const db = t.db;
+
+    const us = [_]fdb.Facet{toFacet("store", "us")};
+    const ca = [_]fdb.Facet{toFacet("store", "ca")};
+    var changes = db.changes();
+    defer changes.deinit();
+    try changes.insertKeyed("a", facetList(&us));
+    try changes.insertKeyed("ab", facetList(&us));
+    try changes.patchKeyed("a", facetList(&ca), facetList(&us));
+    try changes.deleteKeyed("ab");
+    try testing.expectError(error.WrongIdMode, changes.insert(1, facetList(&us)));
+    try testing.expectError(error.InvalidKey, changes.insertKeyed("", facetList(&us)));
+    try changes.commit();
+    try db.update();
+    try expectKeys(db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"ca"} }} }, &.{"a"});
+    try expectKeys(db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"us"} }} }, &.{});
+}
+
+// Pairs of documents are queued together while updates run as fast as they
+// can: an update must never apply half a pair.
+test "database: changes are applied by the same update" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const db = t.db;
+
+    const pairs = 2000;
+    const Writer = struct {
+        db: *fdb.Database,
+        failed: bool = false,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            self.write() catch {
+                self.failed = true;
+            };
+        }
+
+        fn write(self: *@This()) !void {
+            const us = [_]fdb.Facet{toFacet("store", "us")};
+            var changes = self.db.changes();
+            defer changes.deinit();
+            for (0..pairs) |i| {
+                try changes.insert(@intCast(2 * i), facetList(&us));
+                try changes.insert(@intCast(2 * i + 1), facetList(&us));
+                try changes.commit();
+            }
+        }
+    };
+
+    var writer: Writer = .{ .db = db };
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+
+    var updates: usize = 0;
+    var partial: usize = 0;
+    while (writer.done.load(.acquire) == false) : (updates += 1) {
+        try db.update();
+        const count = db.current.get().docCount();
+        if (count % 2 != 0) partial += 1;
+    }
+    thread.join();
+    try testing.expectEqual(false, writer.failed);
+    try db.update();
+
+    try testing.expectEqual(0, partial);
+    try testing.expectEqual(2 * pairs, db.current.get().docCount());
+    // otherwise, it didn't test much
+    try testing.expectEqual(true, updates > 10);
+}
+
+// What a database is opened on has to be one: not a directory (where an
+// older version kept its files), not something else's SQLite file, and not a
+// newer format.
+test "database: format" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    t.db.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer testing.allocator.free(base);
+    try testing.expectError(error.StorageCantOpen, TestDb.open(base, .raw));
+
+    const Sqlite = @import("Sqlite.zig");
+    const other = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/other.db", .{base}, 0);
+    defer testing.allocator.free(other);
+    {
+        const store = try Sqlite.open(std.testing.io, testing.allocator, other, .normal);
+        defer store.close();
+        try store.put(.meta, "something", "else");
+    }
+    try testing.expectError(error.UnsupportedFormat, TestDb.open(other, .raw));
+
+    {
+        const store = try Sqlite.open(std.testing.io, testing.allocator, t.path, .normal);
+        defer store.close();
+        try store.put(.meta, "v", &.{99});
+    }
+    try testing.expectError(error.UnsupportedFormat, TestDb.open(t.path, .raw));
+
+    {
+        const store = try Sqlite.open(std.testing.io, testing.allocator, t.path, .normal);
+        defer store.close();
+        try store.put(.meta, "v", &.{1});
+    }
+    t.db = try TestDb.open(t.path, .raw);
+}
+
+// An update that failed after swapping the queues leaves changes in the one
+// being upgraded: the next update applies them, every one of them.
+test "database: an interrupted update is finished" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    t.db.deinit();
+
+    {
+        // With pending_state 0, pending_b is the one being upgraded. A change
+        // is the big-endian id + sequence => replace, then its FacetKeys.
+        const Sqlite = @import("Sqlite.zig");
+        const store = try Sqlite.open(std.testing.io, testing.allocator, t.path, .normal);
+        defer store.close();
+        const value = [_]u8{1} ++ [_]u8{ 8, 0 } ++ "store\x00us".*;
+        for ([_]u32{ 1, 2 }, 0..) |id, seq| {
+            var key: [12]u8 = undefined;
+            std.mem.writeInt(u32, key[0..4], id, .big);
+            std.mem.writeInt(u64, key[4..12], seq, .big);
+            try store.put(.pending_b, &key, &value);
+        }
+    }
+
+    t.db = try TestDb.open(t.path, .raw);
+    try t.db.update();
+    try expectFacet(t.db, 1, "store", &.{"us"});
+    try expectFacet(t.db, 2, "store", &.{"us"});
+
+    // and new changes still work after it
+    try t.insert(3, &.{"store:ca"});
+    try t.db.update();
+    try expectFacet(t.db, 3, "store", &.{"ca"});
+    try expectFacet(t.db, 1, "store", &.{"us"});
+}

@@ -1,6 +1,6 @@
 const std = @import("std");
 const fdb = @import("facetdb");
-const c = @import("tidesdb_c");
+const Sqlite = @import("Sqlite.zig");
 
 const Sorted = @import("Sorted.zig");
 const Schema = @import("Snapshot.zig").Schema;
@@ -9,26 +9,31 @@ const Transition = @import("Transition.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const CIterator = *c.tidesdb_iter_t;
+const Table = Sqlite.Table;
 
 const meta_pending_key = "p";
 const meta_id_mode_key = "i";
+const meta_format_key = "v";
+
+// Bumped whenever what's stored changes in a way older code can't read.
+const format_version: u8 = 1;
 
 // The pending queue is a log where several changes to the same document can be
 // queued between updates. The key is the DocRef + u64 sequence, allowing changes
 // to be applied in order.
 const seq_len = 8;
 
-// How a pending key identifies its document:
-// The key for a pending document. When IdMode == .raw, it's the u32 id. When
-// IdMode == .mapped, it's the u16 length + external id.
+// The key for a pending document. When IdMode == .raw, it's the big-endian u32
+// id. When IdMode == .mapped, it's the u16 length + external id. The length
+// keeps a key from being mistaken for the prefix of a longer one. Big-endian,
+// so that sequential ids are sequential keys (appends to the B-tree).
 pub const DocRef = struct {
     buf: [2 + fdb.max_key_len]u8 = undefined,
     len: usize = 0,
 
     pub fn fromId(id: u32) DocRef {
         var self: DocRef = .{ .len = 4 };
-        self.buf[0..4].* = @bitCast(id);
+        std.mem.writeInt(u32, self.buf[0..4], id, .big);
         return self;
     }
 
@@ -60,100 +65,103 @@ const Op = enum(u8) {
 const Storage = @This();
 
 io: Io,
+allocator: Allocator,
 id_mode: fdb.IdMode,
-db: *c.tidesdb_t,
-doc_cf: *c.tidesdb_column_family_t,
-meta_cf: *c.tidesdb_column_family_t,
+store: *Sqlite,
 
 pending_state: u1,
 pending_mutex: Io.RwLock,
 pending_seq: std.atomic.Value(u64),
-pending_queued_cf: *c.tidesdb_column_family_t,
-pending_upgrade_cf: *c.tidesdb_column_family_t,
+pending_queued: Table,
+pending_upgrade: Table,
 
-pub fn init(io: Io, path: [:0]const u8, id_mode: fdb.IdMode) !Storage {
-    const db = blk: {
-        var config = c.tidesdb_default_config();
-        config.db_path = @constCast(path.ptr);
-        config.log_level = c.TDB_LOG_NONE;
-        var db: ?*c.tidesdb_t = null;
-        try check(c.tidesdb_open(&config, &db));
-        break :blk db.?;
-    };
-    errdefer _ = c.tidesdb_close(db);
+pub const Options = struct {
+    id_mode: fdb.IdMode = .raw,
+    sync: Sqlite.Sync = .normal,
+};
 
-    const doc_cf = try getOrCreateColumnFamily(db, "doc");
-    const meta_cf = try getOrCreateColumnFamily(db, "meta");
-    var pending_queued_cf = try getOrCreateColumnFamily(db, "qpnd");
-    var pending_upgrade_cf = try getOrCreateColumnFamily(db, "upnd");
-
-    const pending_state: u1 = blk: {
-        var txn: ?*c.tidesdb_txn_t = null;
-        try check(c.tidesdb_txn_begin(db, &txn));
-        defer c.tidesdb_txn_free(txn);
-
-        const ps = (try getTxn(txn.?, meta_cf, meta_pending_key)) orelse break :blk 0;
-        defer c.tidesdb_free(ps.ptr);
-        if (ps.len == 1 and ps[0] == 1) {
-            std.mem.swap(*c.tidesdb_column_family_t, &pending_queued_cf, &pending_upgrade_cf);
-            break :blk 1;
-        }
-        break :blk 0;
-    };
+pub fn init(io: Io, allocator: Allocator, path: [:0]const u8, opts: Options) !Storage {
+    const store = try Sqlite.open(io, allocator, path, opts.sync);
+    errdefer store.close();
 
     var self: Storage = .{
         .io = io,
-        .db = db,
-        .id_mode = id_mode,
-        .doc_cf = doc_cf,
-        .meta_cf = meta_cf,
+        .store = store,
+        .allocator = allocator,
+        .id_mode = opts.id_mode,
         .pending_mutex = .init,
         .pending_seq = .init(0),
-        .pending_state = pending_state,
-        .pending_queued_cf = pending_queued_cf,
-        .pending_upgrade_cf = pending_upgrade_cf,
+        .pending_state = 0,
+        .pending_queued = .pending_a,
+        .pending_upgrade = .pending_b,
     };
 
-    try self.checkIdMode();
+    var reader = try store.reader();
+    defer reader.deinit();
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    if (try reader.get(.meta, meta_pending_key, allocator, &buf)) {
+        if (buf.items.len == 1 and buf.items[0] == 1) {
+            self.pending_state = 1;
+            std.mem.swap(Table, &self.pending_queued, &self.pending_upgrade);
+        }
+    }
+
+    try self.checkMeta(&reader);
 
     // Whatever is still pending was queued before this sequence.
     var seq: u64 = 0;
-    for ([_]*c.tidesdb_column_family_t{ pending_queued_cf, pending_upgrade_cf }) |cf| {
-        var it = try self.iterator(cf);
+    for ([_]Table{ .pending_a, .pending_b }) |table| {
+        var it = reader.iterator(table);
         defer it.deinit();
-        while (it.next()) {
-            const key = try it.key();
-            defer free(key.ptr);
-            _ = try self.pendingDocRef(key);
-            seq = @max(seq, std.mem.readInt(u64, key[key.len - seq_len ..][0..seq_len], .big) + 1);
+        while (try it.next()) |entry| {
+            _ = try self.pendingDocRef(entry.key);
+            seq = @max(seq, std.mem.readInt(u64, entry.key[entry.key.len - seq_len ..][0..seq_len], .big) + 1);
         }
     }
     self.pending_seq = .init(seq);
     return self;
 }
 
-// Once set, the id mode can't change. So we record it in the database and
-// enforce it on re-open.
-fn checkIdMode(self: *const Storage) !void {
-    if (try self.get(self.meta_cf, meta_id_mode_key)) |stored| {
-        defer c.tidesdb_free(stored.ptr);
-        if (stored.len != 1) {
-            return error.InvalidData;
+pub fn deinit(self: *const Storage) void {
+    self.store.close();
+}
+
+// The format version and the id mode are recorded when the database is
+// created. Once set, the id mode can't change, so we enforce it on re-open.
+fn checkMeta(self: *const Storage, reader: *Sqlite.Reader) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(self.allocator);
+
+    if (try reader.get(.meta, meta_format_key, self.allocator, &buf) == false) {
+        {
+            var it = reader.iterator(.meta);
+            defer it.deinit();
+            if (try it.next() != null) {
+                return error.UnsupportedFormat;
+            }
         }
-        if (stored[0] != @backingInt(self.id_mode)) {
-            return error.IdModeMismatch;
-        }
-        return;
+        // a new database
+        // the batch borrows them
+        const version = [_]u8{format_version};
+        const id_mode = [_]u8{@backingInt(self.id_mode)};
+        var batch: Sqlite.Batch = .init(self.allocator);
+        defer batch.deinit();
+        try batch.put(.meta, meta_format_key, &version);
+        try batch.put(.meta, meta_id_mode_key, &id_mode);
+        return self.store.commit(&batch);
+    }
+    if (buf.items.len != 1 or buf.items[0] != format_version) {
+        return error.UnsupportedFormat;
     }
 
-    for ([_]*c.tidesdb_column_family_t{ self.doc_cf, self.pending_queued_cf, self.pending_upgrade_cf }) |cf| {
-        var it = try self.iterator(cf);
-        defer it.deinit();
-        if (it.hasEntries() and self.id_mode != .raw) {
-            return error.IdModeMismatch;
-        }
+    if (try reader.get(.meta, meta_id_mode_key, self.allocator, &buf) == false or buf.items.len != 1) {
+        return error.InvalidData;
     }
-    try self.put(self.meta_cf, meta_id_mode_key, &[_]u8{@backingInt(self.id_mode)});
+    if (buf.items[0] != @backingInt(self.id_mode)) {
+        return error.IdModeMismatch;
+    }
 }
 
 // The DocRef part of a pending key.
@@ -173,8 +181,8 @@ fn pendingDocRef(self: *const Storage, key: []const u8) ![]const u8 {
     return key[0..ref_len];
 }
 
-// What doc_cf is keyed by: the u32 id (raw) or the key (mapped).
-fn docCfKey(self: *const Storage, ref: []const u8) []const u8 {
+// What the docs table is keyed by: the u32 id (raw) or the key (mapped).
+fn docKey(self: *const Storage, ref: []const u8) []const u8 {
     return switch (self.id_mode) {
         .raw => ref,
         .mapped => ref[2..],
@@ -186,16 +194,16 @@ pub const StoredDoc = struct {
     facets: FacetKeys,
 };
 
-// A doc_cf entry. Raw: the key is the id, the value the FacetKeys. Mapped:
-// the key is the document's key, the value is its little-endian u32 id
-// followed by the FacetKeys.
+// A docs entry. Raw: the key is the big-endian id, the value the FacetKeys.
+// Mapped: the key is the document's key, the value is its little-endian u32
+// id followed by the FacetKeys.
 pub fn parseDoc(self: *const Storage, key: []const u8, value: []const u8) !StoredDoc {
     switch (self.id_mode) {
         .raw => {
             if (key.len != 4) {
                 return error.InvalidData;
             }
-            return .{ .id = @bitCast(key[0..4].*), .facets = .{ .buf = value } };
+            return .{ .id = std.mem.readInt(u32, key[0..4], .big), .facets = .{ .buf = value } };
         },
         .mapped => {
             if (value.len < 4) {
@@ -206,33 +214,41 @@ pub fn parseDoc(self: *const Storage, key: []const u8, value: []const u8) !Store
     }
 }
 
-pub fn deinit(self: *const Storage) void {
-    _ = c.tidesdb_close(self.db);
+pub fn queueUpsert(self: *Storage, allocator: Allocator, doc: *const DocRef, facets: fdb.Facets) !void {
+    const data = try encodeUpsert(allocator, facets);
+    defer allocator.free(data);
+    return self.queue(doc, data);
 }
 
-pub fn queueUpsert(self: *Storage, allocator: Allocator, doc: *const DocRef, facets: fdb.Facets) !void {
+pub fn queueDelete(self: *Storage, doc: *const DocRef) !void {
+    return self.queue(doc, &delete_change);
+}
+
+// Removes are applied before adds.
+pub fn queuePatch(self: *Storage, allocator: Allocator, doc: *const DocRef, add: fdb.Facets, remove: fdb.Facets) !void {
+    const data = try encodePatch(allocator, add, remove);
+    defer allocator.free(data);
+    return self.queue(doc, data);
+}
+
+const delete_change = [_]u8{@backingInt(Op.delete)};
+
+fn encodeUpsert(allocator: Allocator, facets: fdb.Facets) ![]u8 {
     const list = facets.ptr[0..facets.len];
     var payload_len: usize = 1;
     for (list) |facet| {
         payload_len += facetKeyLen(facet);
     }
     const data = try allocator.alloc(u8, payload_len);
-    defer allocator.free(data);
-
     data[0] = @backingInt(Op.replace);
     var pos: usize = 1;
     for (list) |facet| {
         pos += writeFacetKey(data[pos..], facet);
     }
-    return self.queue(doc, data);
+    return data;
 }
 
-pub fn queueDelete(self: *Storage, doc: *const DocRef) !void {
-    return self.queue(doc, &.{@backingInt(Op.delete)});
-}
-
-// Removes are applied before adds.
-pub fn queuePatch(self: *Storage, allocator: Allocator, doc: *const DocRef, add: fdb.Facets, remove: fdb.Facets) !void {
+fn encodePatch(allocator: Allocator, add: fdb.Facets, remove: fdb.Facets) ![]u8 {
     const adds = add.ptr[0..add.len];
     const removes = remove.ptr[0..remove.len];
 
@@ -249,8 +265,6 @@ pub fn queuePatch(self: *Storage, allocator: Allocator, doc: *const DocRef, add:
     }
 
     const data = try allocator.alloc(u8, 5 + remove_len + add_len);
-    defer allocator.free(data);
-
     data[0] = @backingInt(Op.patch);
     std.mem.writeInt(u32, data[1..5], @intCast(remove_len), .little);
     var pos: usize = 5;
@@ -260,7 +274,7 @@ pub fn queuePatch(self: *Storage, allocator: Allocator, doc: *const DocRef, add:
     for (adds) |facet| {
         pos += writeFacetKey(data[pos..], facet);
     }
-    return self.queue(doc, data);
+    return data;
 }
 
 fn queue(self: *Storage, doc: *const DocRef, data: []const u8) !void {
@@ -274,8 +288,87 @@ fn queue(self: *Storage, doc: *const DocRef, data: []const u8) !void {
     // Taken with the lock held, so that a change can't end up in a later
     // update than one queued after it.
     std.mem.writeInt(u64, key[ref.len..][0..seq_len], self.pending_seq.fetchAdd(1, .monotonic), .big);
-    return self.put(self.pending_queued_cf, key, data);
+    return self.store.put(self.pending_queued, key, data);
 }
+
+// Changes to several documents, queued together: they end up in the same
+// update, in the order they were added, and a crash keeps all or none of
+// them.
+pub const Changes = struct {
+    storage: *Storage,
+    arena: std.heap.ArenaAllocator,
+    list: std.ArrayList(Change) = .empty,
+
+    const Change = struct {
+        // DocRef, then room for the sequence
+        key: []u8,
+        ref_len: usize,
+        data: []const u8,
+    };
+
+    pub fn init(storage: *Storage, allocator: Allocator) Changes {
+        return .{ .storage = storage, .arena = .init(allocator) };
+    }
+
+    pub fn deinit(self: *Changes) void {
+        self.arena.deinit();
+    }
+
+    pub fn len(self: *const Changes) usize {
+        return self.list.items.len;
+    }
+
+    pub fn upsert(self: *Changes, doc: *const DocRef, facets: fdb.Facets) !void {
+        return self.add(doc, try encodeUpsert(self.arena.allocator(), facets));
+    }
+
+    pub fn patch(self: *Changes, doc: *const DocRef, add_: fdb.Facets, remove: fdb.Facets) !void {
+        return self.add(doc, try encodePatch(self.arena.allocator(), add_, remove));
+    }
+
+    pub fn delete(self: *Changes, doc: *const DocRef) !void {
+        return self.add(doc, &delete_change);
+    }
+
+    fn add(self: *Changes, doc: *const DocRef, data: []const u8) !void {
+        const a = self.arena.allocator();
+        const ref = doc.slice();
+        const key = try a.alloc(u8, ref.len + seq_len);
+        @memcpy(key[0..ref.len], ref);
+        try self.list.append(a, .{ .key = key, .ref_len = ref.len, .data = data });
+    }
+
+    // Queues everything in one commit. On success, the list is empty again.
+    pub fn commit(self: *Changes) !void {
+        const changes = self.list.items;
+        if (changes.len == 0) {
+            return;
+        }
+        const storage = self.storage;
+
+        var batch: Sqlite.Batch = .init(self.arena.child_allocator);
+        defer batch.deinit();
+
+        {
+            // Held until the commit is done, so that update can't swap the
+            // queues in the middle: everything goes to the same one.
+            storage.pending_mutex.lockSharedUncancelable(storage.io);
+            defer storage.pending_mutex.unlockShared(storage.io);
+
+            // consecutive, in the order they were added
+            var seq = storage.pending_seq.fetchAdd(changes.len, .monotonic);
+            for (changes) |change| {
+                std.mem.writeInt(u64, change.key[change.ref_len..][0..seq_len], seq, .big);
+                seq += 1;
+                try batch.put(storage.pending_queued, change.key, change.data);
+            }
+            try storage.store.commit(&batch);
+        }
+
+        self.list = .empty;
+        _ = self.arena.reset(.retain_capacity);
+    }
+};
 
 fn facetKeyLen(facet: fdb.Facet) usize {
     return 2 + facet.name.len + 1 + facet.value.len;
@@ -294,207 +387,88 @@ fn writeFacetKey(buf: []u8, facet: fdb.Facet) usize {
     return 2 + key_len;
 }
 
+// What an update applies. Changes queued from now on go to the other queue.
 pub fn getPendingDocuments(self: *Storage, allocator: Allocator, schema: *const Schema) !PendingDocumentIterator {
-    {
-        var it = try self.iterator(self.pending_upgrade_cf);
-        if (it.hasEntries()) {
-            // a previous upgrade failed, we need to re-process pending_upgrade_cf
-            return .{
-                .it = it,
-                .storage = self,
-                .schema = schema,
-                .allocator = allocator,
-                .doc_cf = self.doc_cf,
-                .pending_cf = self.pending_upgrade_cf,
-            };
-        }
+    var reader = try self.store.reader();
+    errdefer reader.deinit();
+
+    const unfinished = blk: {
+        var it = reader.iterator(self.pending_upgrade);
         defer it.deinit();
+        break :blk try it.next() != null;
+    };
+    if (unfinished) {
+        // a previous update failed after the swap, it has to be done again
+        return .init(self, allocator, schema, reader);
     }
+    reader.deinit();
 
     {
         self.pending_mutex.lockUncancelable(self.io);
         defer self.pending_mutex.unlock(self.io);
 
         const next_state = ~self.pending_state;
-        try self.put(self.meta_cf, meta_pending_key, &[_]u8{next_state});
+        try self.store.put(.meta, meta_pending_key, &[_]u8{next_state});
 
-        std.mem.swap(*c.tidesdb_column_family_t, &self.pending_queued_cf, &self.pending_upgrade_cf);
+        std.mem.swap(Table, &self.pending_queued, &self.pending_upgrade);
         self.pending_state = next_state;
     }
 
-    return .{
-        .storage = self,
-        .schema = schema,
-        .allocator = allocator,
-        .doc_cf = self.doc_cf,
-        .pending_cf = self.pending_upgrade_cf,
-        .it = try self.iterator(self.pending_upgrade_cf),
-    };
+    // After the swap: nothing more can be added to what it reads.
+    reader = try self.store.reader();
+    return .init(self, allocator, schema, reader);
 }
 
 // Every committed document, see parseDoc.
-pub fn getDocuments(self: *const Storage) !Iterator {
-    return self.iterator(self.doc_cf);
+pub fn getDocuments(self: *const Storage) !DocumentIterator {
+    var reader = try self.store.reader();
+    errdefer reader.deinit();
+    return .{ .reader = reader, .it = reader.iterator(.docs) };
 }
 
-fn get(self: *const Storage, cf: *c.tidesdb_column_family_t, key: []const u8) !?[]u8 {
-    var txn_: ?*c.tidesdb_txn_t = null;
-    try check(c.tidesdb_txn_begin(self.db, &txn_));
+pub const DocumentIterator = struct {
+    reader: Sqlite.Reader,
+    it: Sqlite.Iterator,
 
-    const txn = txn_.?;
-    defer c.tidesdb_txn_free(txn);
-    errdefer _ = c.tidesdb_txn_rollback(txn);
-    const raw = try getTxn(txn, cf, key);
-    try check(c.tidesdb_txn_commit(txn));
-    return raw;
-}
-
-fn getTxn(txn: *c.tidesdb_txn_t, cf: *c.tidesdb_column_family_t, key: []const u8) !?[]u8 {
-    var size: usize = 0;
-    var value: [*c]u8 = undefined;
-    const result = c.tidesdb_txn_get(txn, cf, key.ptr, key.len, &value, &size);
-    if (result == c.TDB_ERR_NOT_FOUND) {
-        return null;
-    }
-    try check(result);
-    return value[0..size];
-}
-
-fn put(self: *const Storage, cf: *c.tidesdb_column_family_t, key: []const u8, value: []const u8) !void {
-    var txn_: ?*c.tidesdb_txn_t = null;
-    try check(c.tidesdb_txn_begin(self.db, &txn_));
-
-    const txn = txn_.?;
-    defer c.tidesdb_txn_free(txn);
-    errdefer _ = c.tidesdb_txn_rollback(txn);
-
-    try check(c.tidesdb_txn_put(txn, cf, key.ptr, key.len, value.ptr, value.len, 0));
-    try check(c.tidesdb_txn_commit(txn));
-}
-
-fn iterator(self: *const Storage, cf: *c.tidesdb_column_family_t) !Iterator {
-    var txn_: ?*c.tidesdb_txn_t = null;
-    try check(c.tidesdb_txn_begin(self.db, &txn_));
-
-    const txn = txn_.?;
-    errdefer {
-        _ = c.tidesdb_txn_rollback(txn);
-        c.tidesdb_txn_free(txn);
+    pub fn deinit(self: *DocumentIterator) void {
+        self.it.deinit();
+        self.reader.deinit();
     }
 
-    var it: ?*c.tidesdb_iter_t = null;
-    try check(c.tidesdb_iter_new(txn, cf, &it));
-    check(c.tidesdb_iter_seek_to_first(it.?)) catch |err| switch (err) {
-        error.StorageNotFound => {},
-        else => return err,
-    };
-
-    return .{ .txn = txn, .it = it.? };
-}
-
-fn getOrCreateColumnFamily(db: *c.tidesdb_t, name: [:0]const u8) !*c.tidesdb_column_family_t {
-    if (c.tidesdb_get_column_family(db, name)) |existing| {
-        return existing;
-    }
-    var config = c.tidesdb_default_column_family_config();
-    try check(c.tidesdb_create_column_family(db, name, &config));
-    return c.tidesdb_get_column_family(db, name) orelse return error.StorageColumnFamily;
-}
-
-const Error = error{
-    StorageInvalidArgs,
-    StorageLocked,
-    StorageMemory,
-    StroageIO,
-    StorageCorrupted,
-    StorageInvalidDatabaseId,
-    StorageTxnExpired,
-    StorageTxnAborted,
-    StorageNotFound,
-    StorageUnknown,
-    InvalidData,
-};
-fn check(code: c_int) Error!void {
-    return switch (code) {
-        c.TDB_SUCCESS => {},
-        c.TDB_ERR_INVALID_ARGS => error.StorageInvalidArgs,
-        c.TDB_ERR_LOCKED => error.StorageLocked,
-        c.TDB_ERR_MEMORY => error.StorageMemory,
-        c.TDB_ERR_IO => error.StroageIO,
-        c.TDB_ERR_CORRUPTION => error.StorageCorrupted,
-        c.TDB_ERR_INVALID_DB => error.StorageInvalidDatabaseId,
-        c.TDB_ERR_TXN_EXPIRED => error.StorageTxnExpired,
-        c.TDB_ERR_TXN_ABORTED => error.StorageTxnAborted,
-        c.TDB_ERR_NOT_FOUND => error.StorageNotFound,
-        else => error.StorageUnknown,
-    };
-}
-
-pub const Iterator = struct {
-    txn: *c.tidesdb_txn_t,
-    it: *c.tidesdb_iter_t,
-    started: bool = false,
-
-    pub fn deinit(self: Iterator) void {
-        c.tidesdb_iter_free(self.it);
-        c.tidesdb_txn_free(self.txn);
-    }
-
-    fn hasEntries(self: *Iterator) bool {
-        return c.tidesdb_iter_valid(self.it) == 1;
-    }
-
-    pub fn next(self: *Iterator) bool {
-        if (self.started) {
-            _ = c.tidesdb_iter_next(self.it);
-        } else {
-            self.started = true;
-        }
-        return c.tidesdb_iter_valid(self.it) == 1;
-    }
-
-    pub fn key(self: Iterator) ![]u8 {
-        var l: usize = 0;
-        var v: [*c]u8 = undefined;
-        try check(c.tidesdb_iter_key(self.it, &v, &l));
-        return v[0..l];
-    }
-
-    // tidesdb returns a null pointer for an empty value (e.g. a pending
-    // delete). That comes back as a static empty slice, which must not be freed:
-    // use freeValue.
-    pub fn value(self: Iterator) ![]u8 {
-        var l: usize = 0;
-        var v: [*c]u8 = undefined;
-        try check(c.tidesdb_iter_value(self.it, &v, &l));
-        if (v == null) {
-            return &.{};
-        }
-        return v[0..l];
+    // Valid until the next call
+    pub fn next(self: *DocumentIterator) !?Sqlite.Entry {
+        return self.it.next();
     }
 };
 
 // Yields one Action per document with pending changes: what it was (from
-// doc_cf) and what it is once every change queued for it is applied. A
-// document without any facet left doesn't exist.
+// the docs table) and what it is once every change queued for it is applied.
+// A document without any facet left doesn't exist. Reads come from a
+// snapshot, writes are collected in a batch that commit applies.
 const PendingDocumentIterator = struct {
-    it: Iterator,
-    storage: *const Storage,
+    storage: *Storage,
     allocator: Allocator,
     schema: *const Schema,
-    doc_cf: *c.tidesdb_column_family_t,
-    pending_cf: *c.tidesdb_column_family_t,
+    reader: Sqlite.Reader,
+    it: Sqlite.Iterator,
+    batch: Sqlite.Batch,
     done: bool = false,
 
-    // What the last Action points to, released on the next call to next.
-    // tidesdb buffers:
-    held: std.ArrayList([]u8) = .empty,
+    // Copies of what the current Action points to, reset on the next call to
+    // next: the document's stored value and its pending changes.
+    doc_arena: std.heap.ArenaAllocator,
+    // The first pending entry of the next document, read while looking for
+    // the end of the current one.
+    peeked: ?Sqlite.Entry = null,
+    peek_key: std.ArrayList(u8) = .empty,
+    peek_value: std.ArrayList(u8) = .empty,
     // the document's FacetKeys, as changes are applied
     keys: std.ArrayList([]const u8) = .empty,
     // keys, encoded
     encoded: std.ArrayList(u8) = .empty,
     // what saveDocument writes, in mapped id mode
     value: std.ArrayList(u8) = .empty,
+    existing: std.ArrayList(u8) = .empty,
 
     // The facets point into the iterator and are valid until the next call
     // to next.
@@ -526,55 +500,74 @@ const PendingDocumentIterator = struct {
         old_facets: FacetKeys,
     };
 
-    pub fn deinit(self: *PendingDocumentIterator) void {
-        self.release();
-        self.held.deinit(self.allocator);
-        self.keys.deinit(self.allocator);
-        self.encoded.deinit(self.allocator);
-        self.value.deinit(self.allocator);
-        self.it.deinit();
-    }
-
-    pub fn commit(self: *PendingDocumentIterator) !void {
-        try check(c.tidesdb_txn_commit(self.it.txn));
-    }
-
-    pub fn rollback(self: *const PendingDocumentIterator) void {
-        _ = c.tidesdb_txn_rollback(self.it.txn);
-    }
-
-    fn release(self: *PendingDocumentIterator) void {
-        for (self.held.items) |buf| {
-            freeValue(buf);
-        }
-        self.held.clearRetainingCapacity();
-    }
-
-    fn hold(self: *PendingDocumentIterator, buf: []u8) !void {
-        self.held.append(self.allocator, buf) catch |err| {
-            freeValue(buf);
-            return err;
+    fn init(storage: *Storage, allocator: Allocator, schema: *const Schema, reader_: Sqlite.Reader) !PendingDocumentIterator {
+        var reader = reader_;
+        const it = reader.iterator(storage.pending_upgrade);
+        return .{
+            .storage = storage,
+            .allocator = allocator,
+            .schema = schema,
+            .reader = reader,
+            .it = it,
+            .batch = .init(allocator),
+            .doc_arena = .init(allocator),
         };
     }
 
-    pub fn next(self: *PendingDocumentIterator) !?Action {
-        self.release();
+    pub fn deinit(self: *PendingDocumentIterator) void {
+        self.it.deinit();
+        self.reader.deinit();
+        self.batch.deinit();
+        self.doc_arena.deinit();
+        self.peek_key.deinit(self.allocator);
+        self.peek_value.deinit(self.allocator);
+        self.keys.deinit(self.allocator);
+        self.encoded.deinit(self.allocator);
+        self.value.deinit(self.allocator);
+        self.existing.deinit(self.allocator);
+    }
 
+    // Applies everything saved, deleted and finished, atomically.
+    pub fn commit(self: *PendingDocumentIterator) !void {
+        try self.storage.store.commit(&self.batch);
+    }
+
+    // The next pending entry, copied into the doc arena.
+    fn nextEntry(self: *PendingDocumentIterator) !?Sqlite.Entry {
+        const a = self.doc_arena.allocator();
+        if (self.peeked) |entry| {
+            self.peeked = null;
+            return .{ .key = try a.dupe(u8, entry.key), .value = try a.dupe(u8, entry.value) };
+        }
+        const entry = try self.it.next() orelse return null;
+        return .{ .key = try a.dupe(u8, entry.key), .value = try a.dupe(u8, entry.value) };
+    }
+
+    fn peek(self: *PendingDocumentIterator, entry: Sqlite.Entry) !void {
+        self.peek_key.clearRetainingCapacity();
+        self.peek_value.clearRetainingCapacity();
+        try self.peek_key.appendSlice(self.allocator, entry.key);
+        try self.peek_value.appendSlice(self.allocator, entry.value);
+        self.peeked = .{ .key = self.peek_key.items, .value = self.peek_value.items };
+    }
+
+    pub fn next(self: *PendingDocumentIterator) !?Action {
         while (self.done == false) {
-            if (self.it.next() == false) {
+            _ = self.doc_arena.reset(.retain_capacity);
+
+            const first = try self.nextEntry() orelse {
                 self.done = true;
                 return null;
-            }
+            };
+            const ref = try self.storage.pendingDocRef(first.key);
+            const doc_key = self.storage.docKey(ref);
 
-            const first_key = try self.it.key();
-            try self.hold(first_key);
-            const ref = try self.storage.pendingDocRef(first_key);
-            const doc_key = self.storage.docCfKey(ref);
-
+            // existing is only overwritten by the next document
             const existing: ?StoredDoc = blk: {
-                const raw = try getTxn(self.it.txn, self.doc_cf, doc_key) orelse break :blk null;
-                try self.hold(raw);
-                break :blk try self.storage.parseDoc(doc_key, raw);
+                if (try self.reader.get(.docs, doc_key, self.allocator, &self.existing) == false) {
+                    break :blk null;
+                }
+                break :blk try self.storage.parseDoc(doc_key, self.existing.items);
             };
 
             self.keys.clearRetainingCapacity();
@@ -585,23 +578,19 @@ const PendingDocumentIterator = struct {
                 }
             }
 
-            try self.applyCurrent();
+            try self.apply(first.value);
             while (true) {
-                if (self.it.next() == false) {
+                const entry = try self.it.next() orelse {
                     self.done = true;
                     break;
-                }
-                const key = try self.it.key();
-                if (key.len != first_key.len or std.mem.startsWith(u8, key, ref) == false) {
+                };
+                if (entry.key.len != first.key.len or std.mem.startsWith(u8, entry.key, ref) == false) {
                     // the next document's, leave it for the next call
-                    free(key.ptr);
-                    self.it.started = false;
+                    try self.peek(entry);
                     break;
                 }
-                try self.hold(key);
-                try self.applyCurrent();
+                try self.apply(try self.doc_arena.allocator().dupe(u8, entry.value));
             }
-
             self.encoded.clearRetainingCapacity();
             for (self.keys.items) |key| {
                 var len: [2]u8 = undefined;
@@ -619,21 +608,18 @@ const PendingDocumentIterator = struct {
             }
             if (new_facets.buf.len != 0) {
                 const id: ?u32 = switch (self.storage.id_mode) {
-                    .raw => @bitCast(doc_key[0..4].*),
+                    .raw => std.mem.readInt(u32, doc_key[0..4], .big),
                     .mapped => null,
                 };
                 return .{ .insert = .{ .key = doc_key, .id = id, .new_facets = new_facets } };
             }
             // didn't exist and still doesn't
-            self.release();
         }
         return null;
     }
 
-    // applies the change the iterator is on to keys
-    fn applyCurrent(self: *PendingDocumentIterator) !void {
-        const value = try self.it.value();
-        try self.hold(value);
+    // applies a change (a pending value) to keys
+    fn apply(self: *PendingDocumentIterator, value: []const u8) !void {
         if (value.len == 0) {
             return error.InvalidData;
         }
@@ -735,8 +721,9 @@ const PendingDocumentIterator = struct {
     }
 
     // key is an Action's
-    pub fn deleteDocument(self: *const PendingDocumentIterator, key: []const u8) !void {
-        try check(c.tidesdb_txn_delete(self.it.txn, self.doc_cf, key.ptr, key.len));
+    pub fn deleteDocument(self: *PendingDocumentIterator, key: []const u8) !void {
+        // key is only valid until the next call to next
+        try self.batch.delete(.docs, try self.batch.dupe(key));
     }
 
     // key is an Action's, id the document's doc id (see parseDoc)
@@ -752,12 +739,13 @@ const PendingDocumentIterator = struct {
                 break :blk self.value.items;
             },
         };
-        try check(c.tidesdb_txn_put(self.it.txn, self.doc_cf, key.ptr, key.len, value.ptr, value.len, 0));
+        // both are only valid until the next call to next
+        try self.batch.put(.docs, try self.batch.dupe(key), try self.batch.dupe(value));
     }
 
-    pub fn finish(self: *const PendingDocumentIterator) !void {
-        const start = [1]u8{0};
-        try check(c.tidesdb_txn_delete_range(self.it.txn, self.pending_cf, &start, 1, null, 0));
+    // Everything pending was applied.
+    pub fn finish(self: *PendingDocumentIterator) !void {
+        try self.batch.clear(self.storage.pending_upgrade);
     }
 };
 
@@ -898,14 +886,3 @@ pub const FacetKeys = struct {
         }
     };
 };
-
-pub fn free(str: ?[*]u8) void {
-    c.tidesdb_free(str);
-}
-
-// For values from Iterator.value(), which may be a static empty slice.
-pub fn freeValue(value: []u8) void {
-    if (value.len != 0) {
-        c.tidesdb_free(value.ptr);
-    }
-}

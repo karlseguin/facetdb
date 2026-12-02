@@ -21,6 +21,7 @@ const Config = extern struct {
     sort_fields: [*]const String,
     sort_fields_len: u32,
     id_mode: u8, // fdb.IdMode
+    sync: u8, // Sqlite.Sync
 };
 
 const Clause = extern struct {
@@ -127,6 +128,7 @@ fn open(config: *const Config) !*Database {
         .hierarchy_sep = config.hierarchy_sep,
         .sort_fields = sort_fields,
         .id_mode = std.enums.fromInt(fdb.IdMode, config.id_mode) orelse return error.InvalidIdMode,
+        .sync = std.enums.fromInt(fdb.Sync, config.sync) orelse return error.InvalidSync,
     });
 }
 
@@ -181,6 +183,67 @@ export fn facetdb_patch_key(
 
 export fn facetdb_delete_key(db: *Database, key: String) c_int {
     db.deleteKeyed(slice(key)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_changes_new(db: *Database, out: **Database.Changes) c_int {
+    const changes = allocator.create(Database.Changes) catch |err| return code(err);
+    changes.* = db.changes();
+    out.* = changes;
+    return 0;
+}
+
+export fn facetdb_changes_free(changes: *Database.Changes) void {
+    changes.deinit();
+    allocator.destroy(changes);
+}
+
+export fn facetdb_changes_insert(changes: *Database.Changes, id: u32, list: ?[*]const fdb.Facet, len: u32) c_int {
+    changes.insert(id, toFacets(list, len)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_changes_insert_key(changes: *Database.Changes, key: String, list: ?[*]const fdb.Facet, len: u32) c_int {
+    changes.insertKeyed(slice(key), toFacets(list, len)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_changes_patch(
+    changes: *Database.Changes,
+    id: u32,
+    add: ?[*]const fdb.Facet,
+    add_len: u32,
+    remove: ?[*]const fdb.Facet,
+    remove_len: u32,
+) c_int {
+    changes.patch(id, toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_changes_patch_key(
+    changes: *Database.Changes,
+    key: String,
+    add: ?[*]const fdb.Facet,
+    add_len: u32,
+    remove: ?[*]const fdb.Facet,
+    remove_len: u32,
+) c_int {
+    changes.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_changes_delete(changes: *Database.Changes, id: u32) c_int {
+    changes.delete(id) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_changes_delete_key(changes: *Database.Changes, key: String) c_int {
+    changes.deleteKeyed(slice(key)) catch |err| return code(err);
+    return 0;
+}
+
+export fn facetdb_changes_commit(changes: *Database.Changes) c_int {
+    changes.commit() catch |err| return code(err);
     return 0;
 }
 

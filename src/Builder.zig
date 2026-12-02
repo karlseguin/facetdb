@@ -48,17 +48,12 @@ pub fn load(self: *Builder) !void {
         // it produces.
         var count: usize = 0;
         while (count < tuning.load_batch) : (count += 1) {
-            if (it.next() == false) {
+            const entry = try it.next() orelse {
                 more = false;
                 break;
-            }
-            const key = try it.key();
-            defer Storage.free(key.ptr);
-
-            const value = try it.value();
-            defer Storage.freeValue(value);
-
-            const doc = try db.storage.parseDoc(key, value);
+            };
+            const key = entry.key;
+            const doc = try db.storage.parseDoc(key, entry.value);
             try doc.facets.expand(allocator, &expanded, &db.schema);
             try transition.change(doc.id, null, expanded.doc());
             if (mapped) {
@@ -105,7 +100,6 @@ pub fn update(self: *Builder) !void {
 
     var pendings = try db.storage.getPendingDocuments(allocator, schema);
     defer pendings.deinit();
-    errdefer pendings.rollback();
 
     const mapped = db.idMode() == .mapped;
 

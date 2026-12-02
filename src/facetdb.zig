@@ -5,6 +5,7 @@ pub const Set = @import("Set.zig").Set;
 pub const roaring = @import("roaring_c");
 pub const Query = @import("Query.zig");
 pub const Config = @import("Config.zig");
+pub const Sync = @import("Sqlite.zig").Sync;
 pub const Database = @import("Database.zig");
 pub const Snapshot = @import("Snapshot.zig");
 pub const Transition = @import("Transition.zig");

@@ -668,7 +668,7 @@ fn benchFor(ctx: anytype, budget: u64) !u64 {
 // ---- memory ----
 // Where the process's memory goes with test-db loaded: what the indexes
 // allocate through the Zig allocator, what roaring allocates, and what's
-// left of the C heap (tidesdb).
+// left of the C heap
 const Counting = struct {
     child: std.mem.Allocator,
     live: std.atomic.Value(usize) = .init(0),

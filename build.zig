@@ -19,19 +19,19 @@ pub fn build(b: *std.Build) !void {
         break :blk roaring_c;
     };
 
-    const tidesdb_c = blk: {
-        const tidesdb = b.dependency("tidesdb", .{});
+    const sqlite_c = blk: {
+        const sqlite = b.dependency("sqlite", .{});
         break :blk b.addTranslateC(.{
             .target = target,
             .optimize = optimize,
-            .root_source_file = tidesdb.path("include/db.h"),
+            .root_source_file = sqlite.path("sqlite3.h"),
         });
     };
 
     const c_lib = cLibrary(b, target, optimize, false);
     const roaring_mod = roaring_c.createModule();
-    const tidesdb_mod = tidesdb_c.createModule();
-    const mod = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, false, false);
+    const sqlite_mod = sqlite_c.createModule();
+    const mod = facetModule(b, target, optimize, roaring_mod, sqlite_mod, c_lib, false, false);
     try b.modules.put(b.graph.arena, "facetdb", mod);
 
     const exe = b.addExecutable(.{
@@ -78,7 +78,6 @@ pub fn build(b: *std.Build) !void {
         import_cmd.addPassthruArgs();
     }
 
-
     {
         const bench_exe = b.addExecutable(.{
             .name = "facetdb-bench",
@@ -105,7 +104,7 @@ pub fn build(b: *std.Build) !void {
     {
         // zig build lib: libfacetdb.so + include/facetdb.h, for other languages.
         // Everything is compiled again, position independent.
-        const pic_mod = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, cLibrary(b, target, optimize, true), false, true);
+        const pic_mod = facetModule(b, target, optimize, roaring_mod, sqlite_mod, cLibrary(b, target, optimize, true), false, true);
         const lib = b.addLibrary(.{
             .name = "facetdb",
             .linkage = .dynamic,
@@ -139,7 +138,7 @@ pub fn build(b: *std.Build) !void {
                 .name = "test-tiny",
                 .test_runner = if (fuzz) null else .{ .path = b.path("test_runner.zig"), .mode = .simple },
                 .use_llvm = if (fuzz) true else null,
-                .root_module = facetModule(b, target, optimize, roaring_mod, tidesdb_mod, c_lib, true, false),
+                .root_module = facetModule(b, target, optimize, roaring_mod, sqlite_mod, c_lib, true, false),
             });
             test_step.dependOn(&b.addRunArtifact(tests).step);
         }
@@ -161,7 +160,7 @@ fn facetModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     roaring_c: *std.Build.Module,
-    tidesdb_c: *std.Build.Module,
+    sqlite_c: *std.Build.Module,
     c_lib: *std.Build.Step.Compile,
     tiny: bool,
     pic: bool,
@@ -177,7 +176,7 @@ fn facetModule(
         .root_source_file = b.path("src/facetdb.zig"),
         .imports = &.{
             .{ .name = "roaring_c", .module = roaring_c },
-            .{ .name = "tidesdb_c", .module = tidesdb_c },
+            .{ .name = "sqlite_c", .module = sqlite_c },
         },
     });
 
@@ -190,11 +189,10 @@ fn facetModule(
     return mod;
 }
 
-// CRoaring, tidesdb and lz4 as one static library.
+// CRoaring and SQLite as one static library.
 fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, pic: bool) *std.Build.Step.Compile {
-    const lz4 = b.dependency("lz4", .{});
     const croaring = b.dependency("croaring", .{});
-    const tidesdb = b.dependency("tidesdb", .{});
+    const sqlite = b.dependency("sqlite", .{});
 
     const c_mod = b.createModule(.{
         .target = target,
@@ -236,120 +234,44 @@ fn cLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         .flags = &.{"-std=c11"},
     });
 
-    // tidesdb only needs lz4's block API (LZ4_compress_fast / LZ4_decompress_safe).
     c_mod.addCSourceFiles(.{
-        .root = lz4.path("lib"),
-        .files = &.{"lz4.c"},
-    });
-
-    // tidesdb. Only lz4 compression is enabled (no zstd or snappy).
-    c_mod.addIncludePath(tidesdb.path("src"));
-    c_mod.addIncludePath(tidesdb.path("include"));
-    c_mod.addIncludePath(tidesdb.path("external"));
-    // after tidesdb's external/ so tidesdb gets its own (newer) xxhash.h,
-    // not the older copy that sits next to lz4.h.
-    c_mod.addIncludePath(lz4.path("lib"));
-    c_mod.addCSourceFiles(.{
-        .root = tidesdb.path(""),
-        .files = &.{
-            "src/db.c",
-            "src/engine/engine.c",
-            "src/engine/engine_l0.c",
-            "src/engine/engine_recovery.c",
-            "src/engine/engine_txn.c",
-            "src/engine/engine_compaction.c",
-            "src/engine/engine_reaper.c",
-            "src/engine/engine_iter.c",
-            "src/engine/engine_stats.c",
-            "src/engine/engine_ops.c",
-            "src/engine/engine_backup.c",
-            "src/engine/engine_cf_ops.c",
-            "src/engine/engine_prepared.c",
-            "src/io/block_manager_core.c",
-            "src/io/block_manager_util.c",
-            "src/io/block_manager_write.c",
-            "src/io/block_manager_cursor.c",
-            "src/io/block_manager_recover.c",
-            "src/io/block_manager_fault.c",
-            "src/base/alloc_fault.c",
-            "src/datastructures/skip_list/skip_list_node.c",
-            "src/datastructures/skip_list/skip_list_core.c",
-            "src/datastructures/skip_list/skip_list_read.c",
-            "src/datastructures/skip_list/skip_list_cursor.c",
-            "src/datastructures/skip_list/skip_list_write.c",
-            "src/base/encoding/compress.c",
-            "src/sstable/bloom_filter.c",
-            "src/sstable/partitioned_bloom_filter.c",
-            "src/manifest/manifest_set.c",
-            "src/manifest/manifest_record.c",
-            "src/manifest/manifest_log.c",
-            "src/manifest/manifest_api.c",
-            "src/column_family/cf_config.c",
-            "src/column_family/column_family.c",
-            "src/column_family/cf_registry.c",
-            "src/column_family/cf_iter.c",
-            "src/flush/flush.c",
-            "src/compaction/compaction_exec.c",
-            "src/compaction/compaction_commit.c",
-            "src/compaction/compaction_planner.c",
-            "src/iter/merge_iter.c",
-            "src/iter/merge_sources.c",
-            "src/iter/merge_level_source.c",
-            "src/column_family/level/level_set.c",
-            "src/fdmanager/fdmanager.c",
-            "src/fdmanager/reaper.c",
-            "src/datastructures/queue.c",
-            "src/range_tombstone/range_tombstone.c",
-            "src/sstable/btree/btree_node.c",
-            "src/sstable/btree/btree_node_encode.c",
-            "src/sstable/btree/btree_builder.c",
-            "src/sstable/btree/btree_read.c",
-            "src/sstable/btree/btree_cursor.c",
-            "src/sstable/vlog.c",
-            "src/sstable/vlog_reclaim.c",
-            "src/sstable/vlog_segment.c",
-            "src/sstable/sstable.c",
-            "src/sstable/sstable_footer.c",
-            "src/sstable/sstable_read.c",
-            "src/sstable/sstable_builder.c",
-            "src/base/log.c",
-            "src/base/errors.c",
-            "src/base/thread.c",
-            "src/base/encoding/encoding.c",
-            "src/base/lockfree.c",
-            "src/base/arena.c",
-            "src/cache/cache.c",
-            "src/base/bg_pool.c",
-            "src/base/bg_ticker.c",
-            "src/threadmanager/threadmanager.c",
-            "src/memtable/memtable.c",
-            "src/memtable/l0_immutable.c",
-            "src/memtable/l0_read.c",
-            "src/memtable/backpressure.c",
-            "src/memtable/l0_admission.c",
-            "src/txn/mvcc.c",
-            "src/txn/mvcc_orphan.c",
-            "src/txn/wal_record.c",
-            "src/txn/source.c",
-            "src/txn/key_index.c",
-            "src/txn/writeset.c",
-            "src/txn/readset.c",
-            "src/txn/registry.c",
-            "src/txn/txn.c",
-            "src/txn/txn_commit.c",
-            "src/txn/txn_two_phase.c",
-            "src/txn/l0_adapter.c",
-            "src/txn/cf_source.c",
-            "src/txn/prepare_stage.c",
+        .root = sqlite.path(""),
+        .files = &.{"sqlite3.c"},
+        .flags = &.{
+            "-std=c99",
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_DEFAULT_FILE_PERMISSIONS=0600",
+            "-DSQLITE_DEFAULT_MEMSTATUS=0",
+            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+            "-DSQLITE_DQS=0",
+            "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
+            "-DSQLITE_TEMP_STORE=3",
+            "-DSQLITE_UNTESTABLE",
+            "-DSQLITE_USE_ALLOCA",
+            "-DSQLITE_OMIT_AUTHORIZATION",
+            "-DSQLITE_OMIT_AUTOMATIC_INDEX",
+            "-DSQLITE_OMIT_AUTORESET",
+            "-DSQLITE_OMIT_AUTOVACUUM",
+            "-DSQLITE_OMIT_BETWEEN_OPTIMIZATION",
+            "-DSQLITE_OMIT_CASE_SENSITIVE_LIKE_PRAGMA",
+            "-DSQLITE_OMIT_COMPLETE",
+            "-DSQLITE_OMIT_DECLTYPE",
+            "-DSQLITE_OMIT_DEPRECATED",
+            "-DSQLITE_OMIT_DESERIALIZE",
+            "-DSQLITE_OMIT_GET_TABLE",
+            "-DSQLITE_OMIT_INCRBLOB",
+            "-DSQLITE_OMIT_JSON",
+            "-DSQLITE_OMIT_LIKE_OPTIMIZATION",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_OMIT_PROGRESS_CALLBACK",
+            "-DSQLITE_OMIT_SHARED_CACHE",
+            "-DSQLITE_OMIT_TCL_VARIABLE",
+            "-DSQLITE_OMIT_TEMPDB",
+            "-DSQLITE_OMIT_TRACE",
+            "-DSQLITE_OMIT_UTF16",
+            "-DSQLITE_OMIT_XFER_OPT",
         },
-        .flags = &.{ "-D_GNU_SOURCE", "-DTIDESDB_HAVE_POSIX_FALLOCATE", "-DTIDESDB_HAVE_LZ4" },
     });
-    c_mod.addCSourceFiles(.{
-        .root = tidesdb.path(""),
-        .files = &.{"external/xxhash.c"},
-        .flags = &.{"-w"},
-    });
-
     return b.addLibrary(.{
         .name = if (pic) "facetdb-c-pic" else "facetdb-c",
         .linkage = .static,

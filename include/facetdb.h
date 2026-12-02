@@ -44,14 +44,27 @@ enum {
 
 #define FACETDB_MAX_KEY_LEN 512
 
+// How durable a queued change is.
+enum {
+	// Survives the process crashing. If the OS crashes (or the power fails),
+	// the last commits can be lost, but the database is never corrupted.
+	// Only checkpoints are fsync'd.
+	FACETDB_SYNC_NORMAL = 0,
+	// Every commit is fsync'd so nothing committed is ever lost. To maintain
+	// performance, should be used with facetdb_changes to only have one fsync
+	// per batch.
+	FACETDB_SYNC_FULL = 1,
+};
+
 typedef struct {
-	const char *db_path; // null-terminated, created if missing
+	const char *db_path; // the SQLite database file, null-terminated, created if missing
 	char hierarchy_sep;  // 0 for none, e.g. '/' makes "tea/green" a child of "tea"
 	// Facets with these names aren't indexed as sets. Their value is numeric
 	// and queries can sort by them.
 	const facetdb_string *sort_fields;
 	uint32_t sort_fields_len;
 	uint8_t id_mode; // FACETDB_ID_*
+	uint8_t sync;    // FACETDB_SYNC_*
 } facetdb_config;
 
 // Values within a clause are OR'd, clauses are AND'd.
@@ -153,6 +166,33 @@ int facetdb_patch_key(facetdb_database *db, facetdb_string key,
 	const facetdb_facet *add, uint32_t add_len,
 	const facetdb_facet *remove, uint32_t remove_len);
 int facetdb_delete_key(facetdb_database *db, facetdb_string key);
+
+// A group of changes queued atomically. Each add validates its change like the
+// single-document functions do and one that fails isn't added while the others
+// are.
+typedef struct facetdb_changes facetdb_changes;
+
+int facetdb_changes_new(facetdb_database *db, facetdb_changes **out);
+// Discards whatever wasn't committed.
+void facetdb_changes_free(facetdb_changes *changes);
+
+int facetdb_changes_insert(facetdb_changes *changes, uint32_t id, const facetdb_facet *facets, uint32_t len);
+int facetdb_changes_patch(facetdb_changes *changes, uint32_t id,
+	const facetdb_facet *add, uint32_t add_len,
+	const facetdb_facet *remove, uint32_t remove_len);
+int facetdb_changes_delete(facetdb_changes *changes, uint32_t id);
+
+int facetdb_changes_insert_key(facetdb_changes *changes, facetdb_string key, const facetdb_facet *facets, uint32_t len);
+int facetdb_changes_patch_key(facetdb_changes *changes, facetdb_string key,
+	const facetdb_facet *add, uint32_t add_len,
+	const facetdb_facet *remove, uint32_t remove_len);
+int facetdb_changes_delete_key(facetdb_changes *changes, facetdb_string key);
+
+// Queues them all in one commit (still not visible until facetdb_update).
+// On success the changes is empty and can be reused; on error nothing was
+// queued.
+int facetdb_changes_commit(facetdb_changes *changes);
+
 // Applies everything queued and publishes a new snapshot.
 int facetdb_update(facetdb_database *db);
 

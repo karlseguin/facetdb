@@ -22,7 +22,10 @@ arena: std.heap.ArenaAllocator,
 current: Snapshot.Current,
 
 pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
-    const storage = try Storage.init(io, config.db_path, config.id_mode);
+    const storage = try Storage.init(io, allocator, config.db_path, .{
+        .id_mode = config.id_mode,
+        .sync = config.sync,
+    });
     errdefer storage.deinit();
 
     const self = try allocator.create(Database);
@@ -189,6 +192,71 @@ pub fn deleteKeyed(self: *Database, key: []const u8) !void {
     try self.expectMode(.mapped);
     try self.storage.queueDelete(&try .fromKey(key));
 }
+
+// A group of changes that's queued atomically
+pub fn changes(self: *Database) Changes {
+    return .{ .db = self, .inner = .init(&self.storage, self.allocator) };
+}
+
+pub const Changes = struct {
+    db: *Database,
+    inner: Storage.Changes,
+
+    pub fn deinit(self: *Changes) void {
+        self.inner.deinit();
+    }
+
+    // How many changes would be committed
+    pub fn len(self: *const Changes) usize {
+        return self.inner.len();
+    }
+
+    // See Database.insertDocument. A change that fails validation isn't
+    // added, the others stay.
+    pub fn insert(self: *Changes, id: u32, facets: fdb.Facets) !void {
+        try self.db.expectMode(.raw);
+        try self.db.validate(facets, true);
+        try self.inner.upsert(&.fromId(id), facets);
+    }
+
+    pub fn insertKeyed(self: *Changes, key: []const u8, facets: fdb.Facets) !void {
+        try self.db.expectMode(.mapped);
+        const doc: Storage.DocRef = try .fromKey(key);
+        try self.db.validate(facets, true);
+        try self.inner.upsert(&doc, facets);
+    }
+
+    pub fn patch(self: *Changes, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
+        try self.db.expectMode(.raw);
+        try self.db.validate(add, true);
+        try self.db.validate(remove, false);
+        try self.inner.patch(&.fromId(id), add, remove);
+    }
+
+    pub fn patchKeyed(self: *Changes, key: []const u8, add: fdb.Facets, remove: fdb.Facets) !void {
+        try self.db.expectMode(.mapped);
+        const doc: Storage.DocRef = try .fromKey(key);
+        try self.db.validate(add, true);
+        try self.db.validate(remove, false);
+        try self.inner.patch(&doc, add, remove);
+    }
+
+    pub fn delete(self: *Changes, id: u32) !void {
+        try self.db.expectMode(.raw);
+        try self.inner.delete(&.fromId(id));
+    }
+
+    pub fn deleteKeyed(self: *Changes, key: []const u8) !void {
+        try self.db.expectMode(.mapped);
+        try self.inner.delete(&try .fromKey(key));
+    }
+
+    // Queues them all (still not visible until update). On success, it's
+    // empty and can be reused. On error, nothing was queued.
+    pub fn commit(self: *Changes) !void {
+        return self.inner.commit();
+    }
+};
 
 // Applies everything that was queued. Builds the next generation of the
 // indexes and then swaps it out as the current one (running queries can safely

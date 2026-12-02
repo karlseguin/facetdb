@@ -13,13 +13,9 @@
             .url = "https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.4.0.tar.gz",
             .hash = "N-V-__8AAJvfIxLrY1izzVtyh4kf7VX7sJabwVe_UTAEtK4A",
         },
-        .tidesdb = .{
-            .url = "https://github.com/tidesdb/tidesdb/archive/refs/tags/v10.2.1.tar.gz",
-            .hash = "N-V-__8AABwGtgHVKXkaDsyajbHngNJimUQWQOaz0aV77ed-",
-        },
-        .lz4 = .{
-            .url = "https://github.com/lz4/lz4/archive/refs/tags/v1.10.0.tar.gz",
-            .hash = "N-V-__8AAPaNGQD6bmfRjArvYAnsL8DYxbXiNxVE_B6HRpUx",
+        .sqlite = .{
+            .url = "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip",
+            .hash = "N-V-__8AAETTsABEodUZZFAyfdAm9hEyqBXuLw9pRSO0vFh9",
         },
     },
 }

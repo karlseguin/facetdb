@@ -4,8 +4,9 @@
 //
 //   node scripts/off/export.mjs ../tags/off.sqlite | zig build import -Doptimize=ReleaseFast -- off-db [batch]
 //
-// db.update() is called every `batch` documents (default 50000) and once at
-// the end, so the pending column family and the update txn stay bounded.
+// Documents are queued 1000 at a time (Database.changes), and db.update() is
+// called every `batch` documents (default 50000) and once at the end, so the
+// pending queue and each update stay bounded.
 const std = @import("std");
 const fdb = @import("facetdb");
 
@@ -30,6 +31,9 @@ pub fn main(init: std.process.Init) !void {
     var facets: std.ArrayList(fdb.Facet) = .empty;
     defer facets.deinit(gpa);
 
+    var changes = db.changes();
+    defer changes.deinit();
+
     const started = std.Io.Clock.awake.now(io);
     var count: usize = 0;
     var line_no: usize = 0;
@@ -44,8 +48,8 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidInput;
         };
 
-        // facets point into `line`, insertDocument copies them before the
-        // next takeDelimiter invalidates the buffer
+        // facets point into `line`, insert copies them before the next
+        // takeDelimiter invalidates the buffer
         facets.clearRetainingCapacity();
         while (it.next()) |tag| {
             const sep = std.mem.indexOfScalar(u8, tag, ':') orelse {
@@ -60,15 +64,20 @@ pub fn main(init: std.process.Init) !void {
             });
         }
 
-        try db.insertDocument(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
+        try changes.insert(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
         count += 1;
+        if (changes.len() == 1000) {
+            try changes.commit();
+        }
 
         if (count % batch == 0) {
+            try changes.commit();
             try db.update();
             std.debug.print("\r{d} documents  {d}s   ", .{ count, elapsed(io, started) });
         }
     }
 
+    try changes.commit();
     try db.update();
     std.debug.print("\rimported {d} documents in {d}s\n", .{ count, elapsed(io, started) });
 }
