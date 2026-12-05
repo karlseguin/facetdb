@@ -4,7 +4,9 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const use_llvm = optimize != .debug;
+    // Zig's self-hosted backend is only usable on x86_64
+    const self_hosted = target.result.cpu.arch == .x86_64;
+    const use_llvm = optimize != .debug or self_hosted == false;
 
     const roaring_c = blk: {
         const croaring = b.dependency("croaring", .{});
@@ -15,6 +17,8 @@ pub fn build(b: *std.Build) !void {
         });
         roaring_c.addIncludePath(croaring.path("include"));
         roaring_c.defineCMacro("ROARING_DISABLE_X64", "1");
+        // translate-c can't handle the NEON intrinsics in array.h's inline functions.
+        roaring_c.defineCMacro("DISABLENEON", "1");
         roaring_c.defineCMacro("CROARING_ATOMIC_IMPL", "1"); // CROARING_ATOMIC_IMPL_NONE
         break :blk roaring_c;
     };
@@ -102,28 +106,59 @@ pub fn build(b: *std.Build) !void {
     }
 
     {
-        // zig build lib: libfacetdb.so + include/facetdb.h, for other languages.
-        // Everything is compiled again, position independent.
+        // zig build lib: libfacetdb.so, libfacetdb.a and include/facetdb.h, for
+        // other languages. Everything is compiled again, position independent.
         const pic_mod = facetModule(b, target, optimize, roaring_mod, sqlite_mod, cLibrary(b, target, optimize, true), false, true);
+        const c_api = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+            .link_libc = true,
+            .root_source_file = b.path("src/c.zig"),
+            .imports = &.{
+                .{ .name = "facetdb", .module = pic_mod },
+            },
+        });
+
         const lib = b.addLibrary(.{
             .name = "facetdb",
             .linkage = .dynamic,
             // the self-hosted linker ignores the version script
             .use_llvm = true,
-            .root_module = b.createModule(.{
-                .target = target,
-                .optimize = optimize,
-                .pic = true,
-                .link_libc = true,
-                .root_source_file = b.path("src/c.zig"),
-                .imports = &.{
-                    .{ .name = "facetdb", .module = pic_mod },
-                },
-            }),
+            .root_module = c_api,
         });
         lib.version_script = b.path("include/facetdb.map");
-        const lib_step = b.step("lib", "Build the shared library for the C API");
+
+        // The static library is one relocatable object holding facetdb,
+        // SQLite, CRoaring and the Zig runtimes, with every symbol but
+        // facetdb_* made local.
+        const obj = b.addObject(.{
+            .name = "facetdb",
+            .use_llvm = true,
+            .root_module = c_api,
+        });
+        obj.bundle_compiler_rt = true;
+        obj.bundle_ubsan_rt = true;
+        // llvm-objcopy, unlike binutils', handles every arch and Mach-O, where
+        // C symbols have a leading underscore.
+        const localize = b.addSystemCommand(&.{ "llvm-objcopy", "--wildcard", "--keep-global-symbol=facetdb_*", "--keep-global-symbol=_facetdb_*" });
+        if (optimize != .debug) {
+            // keeps the symbol table, so profiles still name functions
+            localize.addArg("--strip-debug");
+        }
+        localize.addFileArg(obj.getEmittedBin());
+        const localized = localize.addOutputFileArg("facetdb.o");
+        const archive = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "rcs" });
+        if (target.result.os.tag.isDarwin()) {
+            // Apple's linker wants a BSD-style symbol table
+            archive.addArg("--format=darwin");
+        }
+        const static_lib = archive.addOutputFileArg("libfacetdb.a");
+        archive.addFileArg(localized);
+
+        const lib_step = b.step("lib", "Build the shared and static libraries for the C API");
         lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+        lib_step.dependOn(&b.addInstallLibFile(static_lib, "libfacetdb.a").step);
         lib_step.dependOn(&b.addInstallHeaderFile(b.path("include/facetdb.h"), "facetdb.h").step);
     }
 
@@ -137,7 +172,7 @@ pub fn build(b: *std.Build) !void {
             const tests = b.addTest(.{
                 .name = "test-tiny",
                 .test_runner = if (fuzz) null else .{ .path = b.path("test_runner.zig"), .mode = .simple },
-                .use_llvm = if (fuzz) true else null,
+                .use_llvm = if (fuzz or !self_hosted) true else null,
                 .root_module = facetModule(b, target, optimize, roaring_mod, sqlite_mod, c_lib, true, false),
             });
             test_step.dependOn(&b.addRunArtifact(tests).step);
@@ -145,6 +180,7 @@ pub fn build(b: *std.Build) !void {
         if (!fuzz) {
             const tests = b.addTest(.{
                 .name = "test",
+                .use_llvm = if (self_hosted) null else true,
                 .root_module = mod,
                 .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
             });

@@ -1,4 +1,6 @@
-// facetdb C API. Build with `zig build lib` (zig-out/lib/libfacetdb.so).
+// facetdb C API. Build with `zig build lib`: zig-out/lib/libfacetdb.so, and
+// libfacetdb.a, which has every symbol but facetdb_* local (its SQLite
+// doesn't clash with another one in the program).
 //
 // Every function that can fail returns 0 on success, or an error code that
 // facetdb_error_name turns into a name ("FacetTooLong", "UnknownSortField", ...).
