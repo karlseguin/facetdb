@@ -4,11 +4,17 @@
 //
 //   node scripts/off/export.mjs ../tags/off.sqlite | zig build import -Doptimize=ReleaseFast -- off-db [batch]
 //
+// With --text, the database is opened as one with text (see off.zig and
+// scripts/off/export-text.mjs), so that its text fields aren't indexed as sets:
+//
+//   node scripts/off/export-text.mjs ../tags/off.sqlite | zig build import -Doptimize=ReleaseFast -- off-text-db --text
+//
 // Documents are queued 1000 at a time (Database.changes), and db.update() is
 // called every `batch` documents (default 50000) and once at the end, so the
 // pending queue and each update stay bounded.
 const std = @import("std");
 const fdb = @import("facetdb");
+const off = @import("off.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -16,12 +22,20 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        std.debug.print("usage: import <db_path> [batch]\n", .{});
+        std.debug.print("usage: import <db_path> [batch] [--text]\n", .{});
         std.process.exit(1);
     }
-    const batch: usize = if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 50_000;
+    var batch: usize = 50_000;
+    var with_text = false;
+    for (args[2..]) |arg| {
+        if (std.mem.eql(u8, arg, "--text")) {
+            with_text = true;
+        } else {
+            batch = try std.fmt.parseInt(usize, arg, 10);
+        }
+    }
 
-    var db = try fdb.Database.init(io, gpa, .{ .db_path = args[1] });
+    var db = try fdb.Database.init(io, gpa, if (with_text) off.textConfig(args[1]) else .{ .db_path = args[1] });
     defer db.deinit();
 
     var buf: [64 * 1024]u8 = undefined;

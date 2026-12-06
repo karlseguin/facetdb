@@ -106,6 +106,30 @@ pub fn build(b: *std.Build) !void {
     }
 
     {
+        // full text search against an Open Food Facts database with text
+        const search_exe = b.addExecutable(.{
+            .name = "facetdb-search",
+            .use_llvm = use_llvm,
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .root_source_file = b.path("src/cmd/search.zig"),
+                .imports = &.{
+                    .{ .name = "facetdb", .module = mod },
+                },
+            }),
+        });
+        b.installArtifact(search_exe);
+
+        const search_step = b.step("search", "Full text search against an Open Food Facts database with text");
+        const search_cmd = b.addRunArtifact(search_exe);
+        search_cmd.stdio = .inherit;
+        search_step.dependOn(&search_cmd.step);
+        search_cmd.step.dependOn(b.getInstallStep());
+        search_cmd.addPassthruArgs();
+    }
+
+    {
         // zig build lib: libfacetdb.so, libfacetdb.a and include/facetdb.h, for
         // other languages. Everything is compiled again, position independent.
         const pic_mod = facetModule(b, target, optimize, roaring_mod, sqlite_mod, cLibrary(b, target, optimize, true), false, true);

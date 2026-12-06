@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const fts = @import("text.zig");
 const Snapshot = @import("Snapshot.zig");
 const Sorted = @import("Sorted.zig");
 const Set = @import("Set.zig").Set;
@@ -15,6 +16,14 @@ offset: u32 = 0,
 sort: ?Sort = null,
 facets: []const Facet = &.{},
 clauses: []const Clause = &.{},
+// Full text search (see text.zig): only documents that match every word or,
+// when the clauses leave none of those, any word (Result.partial), as if it
+// were another clause.
+// Results are ranked: documents that match every word first, then those that
+// are what the query names. Within that, the best matches come first or,
+// with a sort, the sort's order. Text without words to search for ("the")
+// is ignored. Without Config.text_fields, it's an error (NoTextFields).
+text: []const u8 = "",
 
 // Force how to sorts/counts. Used for testing
 sorting: Sorting = .auto,
@@ -82,6 +91,11 @@ pub const Result = struct {
     keys: []const []const u8 = &.{},
     facets: []const Panel, // One per Query.facets, in the same order
     generation: u64,
+    // No document matched every word of Query.text, these match some of them
+    partial: bool = false,
+    // Query.text had no words to search for ("the", "a"): it was ignored, as
+    // if there was no text
+    text_ignored: bool = false,
 
     snapshot: *Snapshot, // values are slices into this snapshot
     arena: ArenaAllocator,
@@ -103,6 +117,7 @@ pub fn run(q: Query, allocator: Allocator, snapshot: *Snapshot, schema: *const S
     var exec: Exec = .{
         .q = q,
         .gpa = allocator,
+        .schema = schema,
         .snapshot = snapshot,
         .scratch = scratch.allocator(),
     };
@@ -122,15 +137,38 @@ pub fn run(q: Query, allocator: Allocator, snapshot: *Snapshot, schema: *const S
 
     exec.clause_sets = try exec.scratch.alloc(*const Set, q.clauses.len);
     for (q.clauses, exec.clause_sets) |clause, *set| {
+        if (clause.name.len == 0 and schema.reservesEmptyName()) {
+            // The empty name is the text index's facet, which isn't for clauses.
+            return error.InvalidFacetName;
+        }
         set.* = try exec.evaluateClause(clause);
     }
-    const matches = try exec.intersectClauses(null);
+
+    var text_ignored = false;
+    if (q.text.len != 0) {
+        if (schema.text_fields.len == 0) {
+            // ignoring it would look like everything matched
+            return error.NoTextFields;
+        }
+        if (try fts.search(allocator, exec.scratch, snapshot, schema, q.text, .{ .rank = q.limit != 0 })) |found| {
+            exec.text_all = found;
+            exec.text_all_set = try exec.own(found.matches);
+        } else {
+            text_ignored = true;
+        }
+    }
+    const main = try exec.intersect(null);
+    const matches = main.set;
+    exec.text_main = if (main.any) exec.text_any else exec.text_all;
 
     return .{
         .total = matches.count,
         .docs = try exec.page(arena.allocator(), matches, sorted),
         .facets = try exec.panels(arena.allocator(), matches),
         .generation = snapshot.generation,
+        // partial says what the matches are: there are none to say it of
+        .partial = matches.count != 0 and (main.any or (if (exec.text_all) |r| r.partial else false)),
+        .text_ignored = text_ignored,
         .snapshot = snapshot,
         .arena = arena,
     };
@@ -148,6 +186,18 @@ const Exec = struct {
     key: std.ArrayList(u8) = .empty,
     // what baseWithout already figured out
     bases: std.ArrayList(Base) = .empty,
+    schema: *const Snapshot.Schema,
+    // Query.text: the documents with every word (or, when none has them all,
+    // with any word) ...
+    text_all: ?fts.Result = null,
+    text_all_set: ?*const Set = null,
+    // ... and with any word, for when the clauses leave none of the former
+    // (see intersect). Searched for when needed.
+    text_any: ?fts.Result = null,
+    text_any_set: ?*const Set = null,
+    text_any_searched: bool = false,
+    // the one the result's documents are from, which ranks them
+    text_main: ?fts.Result = null,
 
     const Base = struct {
         name: []const u8,
@@ -194,10 +244,48 @@ const Exec = struct {
         };
     }
 
-    // Every clause AND'd, except the ones for the facet `without`.
-    fn intersectClauses(self: *Exec, without: ?[]const u8) !*const Set {
-        const sets = try self.scratch.alloc(*const Set, self.clause_sets.len);
+    const Intersection = struct {
+        set: *const Set,
+        // the text's documents with any word (see intersect)
+        any: bool = false,
+    };
+
+    // Every clause but the facet `without`'s, and Query.text: the documents
+    // with every word or, when the clauses leave none of those, with any.
+    // Each panel decides this on its own, so that a value's count is what
+    // selecting it gives.
+    fn intersect(self: *Exec, without: ?[]const u8) !Intersection {
+        const all = try self.intersectClauses(without, self.text_all_set);
+        const found = self.text_all orelse return .{ .set = all };
+        // with fewer words, or none with all of them, it's already any
+        if (all.count != 0 or found.partial or found.hits.len == 0 or found.words < 2) {
+            return .{ .set = all };
+        }
+        const any = try self.textAny() orelse return .{ .set = all };
+        return .{ .set = try self.intersectClauses(without, any), .any = true };
+    }
+
+    fn textAny(self: *Exec) !?*const Set {
+        if (self.text_any_searched == false) {
+            self.text_any_searched = true;
+            const options: fts.Options = .{ .rank = self.q.limit != 0, .any = true };
+            if (try fts.search(self.gpa, self.scratch, self.snapshot, self.schema, self.q.text, options)) |found| {
+                self.text_any = found;
+                self.text_any_set = try self.own(found.matches);
+            }
+        }
+        return self.text_any_set;
+    }
+
+    // Every clause AND'd, except the ones for the facet `without`, and the
+    // text's set.
+    fn intersectClauses(self: *Exec, without: ?[]const u8, text_set: ?*const Set) !*const Set {
+        const sets = try self.scratch.alloc(*const Set, self.clause_sets.len + 1);
         var len: usize = 0;
+        if (text_set) |set| {
+            sets[0] = set;
+            len = 1;
+        }
         for (self.q.clauses, self.clause_sets) |clause, set| {
             if (without) |name| {
                 if (std.mem.eql(u8, clause.name, name)) {
@@ -236,6 +324,11 @@ const Exec = struct {
         const len: usize = @min(q.limit, matches.count - q.offset);
         const docs = try arena.alloc(u32, len);
 
+        if (self.text_main) |found| {
+            try self.rank(found.hits, matches, sorted, docs);
+            return docs;
+        }
+
         const index = sorted orelse {
             const written = matches.range(q.offset, docs);
             std.debug.assert(written == len);
@@ -264,6 +357,51 @@ const Exec = struct {
             try self.gather(matches, index, docs);
         }
         return docs;
+    }
+
+    const Ranked = struct {
+        hit: fts.Hit,
+        value: f64,
+    };
+
+    // The text's hits that match, by tier, then the sort or score.
+    fn rank(self: *Exec, hits: []const fts.Hit, matches: *const Set, sorted: ?*const Sorted, out: []u32) !void {
+        const list = try self.scratch.alloc(Ranked, matches.count);
+        var len: usize = 0;
+        for (hits) |hit| {
+            // matches is the hits, or fewer of them when there are clauses
+            if (matches.count != hits.len and matches.contains(hit.doc) == false) {
+                continue;
+            }
+            list[len] = .{ .hit = hit, .value = if (sorted) |index| index.get(hit.doc) else 0 };
+            len += 1;
+        }
+        std.debug.assert(len == matches.count);
+
+        const Context = struct {
+            sorted: bool,
+            desc: bool,
+
+            fn before(ctx: @This(), a: Ranked, b: Ranked) bool {
+                switch (fts.Hit.tierOrder(a.hit, b.hit)) {
+                    .lt => return true,
+                    .gt => return false,
+                    .eq => {},
+                }
+                if (ctx.sorted) {
+                    return Entry.before(ctx.desc, .{ .value = a.value, .doc = a.hit.doc }, .{ .value = b.value, .doc = b.hit.doc });
+                }
+                if (a.hit.score != b.hit.score) {
+                    return a.hit.score > b.hit.score;
+                }
+                return a.hit.doc < b.hit.doc;
+            }
+        };
+        const ctx: Context = .{ .sorted = sorted != null, .desc = if (self.q.sort) |s| s.desc else false };
+        const top = selectFirst(Ranked, list, self.q.offset + out.len, ctx, Context.before);
+        for (top[self.q.offset..], out) |r, *doc| {
+            doc.* = r.hit.doc;
+        }
     }
 
     const Collector = struct {
@@ -495,7 +633,7 @@ const Exec = struct {
         var set = matches;
         for (self.q.clauses) |clause| {
             if (std.mem.eql(u8, clause.name, name)) {
-                set = try self.intersectClauses(name);
+                set = (try self.intersect(name)).set;
                 break;
             }
         }
@@ -649,3 +787,47 @@ const Exec = struct {
         };
     }
 };
+
+// The first n of items, in order, without sorting all of them: a common
+// word matches 100K documents, a page is 20. Reorders items.
+pub fn selectFirst(comptime T: type, items: []T, n: usize, ctx: anytype, comptime before: fn (@TypeOf(ctx), T, T) bool) []T {
+    std.debug.assert(n <= items.len);
+    if (n * 4 >= items.len) {
+        std.mem.sortUnstable(T, items, ctx, before);
+        return items[0..n];
+    }
+    if (n == 0) {
+        return items[0..0];
+    }
+
+    // items[0..n] as a heap with the last of them at the root
+    const heap = items[0..n];
+    const Heap = struct {
+        fn siftDown(h: []T, start: usize, c: @TypeOf(ctx)) void {
+            var i = start;
+            while (true) {
+                var last = i;
+                const l = 2 * i + 1;
+                const r = l + 1;
+                if (l < h.len and before(c, h[last], h[l])) last = l;
+                if (r < h.len and before(c, h[last], h[r])) last = r;
+                if (last == i) return;
+                std.mem.swap(T, &h[i], &h[last]);
+                i = last;
+            }
+        }
+    };
+    var i = n / 2;
+    while (i > 0) {
+        i -= 1;
+        Heap.siftDown(heap, i, ctx);
+    }
+    for (items[n..]) |item| {
+        if (before(ctx, item, heap[0])) {
+            heap[0] = item;
+            Heap.siftDown(heap, 0, ctx);
+        }
+    }
+    std.mem.sortUnstable(T, heap, ctx, before);
+    return heap;
+}

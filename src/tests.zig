@@ -14,6 +14,7 @@ const Query = @import("Query.zig");
 const Sorted = @import("Sorted.zig");
 const Snapshot = @import("Snapshot.zig");
 const Transition = @import("Transition.zig");
+const fts = @import("text.zig");
 const expectSet = @import("Set.zig").expectSet;
 
 const testing = @import("testing.zig");
@@ -1929,4 +1930,679 @@ test "database: an interrupted update is finished" {
     try t.db.update();
     try expectFacet(t.db, 3, "store", &.{"ca"});
     try expectFacet(t.db, 1, "store", &.{"us"});
+}
+
+// ---------------------------------------------------------------------------
+// Full text search
+// ---------------------------------------------------------------------------
+
+const TextDb = struct {
+    tmp: std.testing.TmpDir,
+    path: [:0]u8,
+    db: *fdb.Database,
+
+    fn init() !TextDb {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path}, 0);
+        errdefer testing.allocator.free(path);
+        return .{ .tmp = tmp, .path = path, .db = try open(path) };
+    }
+
+    fn open(path: [:0]const u8) !*fdb.Database {
+        return fdb.Database.init(std.testing.io, testing.allocator, .{
+            .db_path = path,
+            .hierarchy_sep = sep,
+            .sort_fields = &.{"price"},
+            .text_fields = &.{ "title", "description" },
+            .text_categories = &.{"category"},
+            .text_attributes = &.{"ingredient"},
+        });
+    }
+
+    fn reopen(self: *TextDb) !void {
+        self.db.deinit();
+        self.db = try open(self.path);
+    }
+
+    fn deinit(self: *TextDb) void {
+        self.db.deinit();
+        testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    // "name:value" pairs
+    fn insert(self: *TextDb, id: u32, facets: []const []const u8) !void {
+        var list: [16]fdb.Facet = undefined;
+        for (facets, list[0..facets.len]) |facet, *f| {
+            const colon = std.mem.indexOfScalar(u8, facet, ':').?;
+            f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
+        }
+        try self.db.insertDocument(id, .{ .len = @intCast(facets.len), .ptr = &list });
+    }
+
+    fn search(self: *TextDb, text: []const u8) !Query.Result {
+        return self.db.query(testing.allocator, .{ .text = text, .limit = 100 });
+    }
+
+    fn expectSearch(self: *TextDb, text: []const u8, expected: []const u32) !void {
+        var result = try self.search(text);
+        defer result.deinit();
+        errdefer std.debug.print("search \"{s}\": {any}\n", .{ text, result.docs });
+        try testing.expectEqualSlices(u32, expected, result.docs);
+        try testing.expectEqual(expected.len, result.total);
+        try testing.expectEqual(false, result.partial);
+    }
+};
+
+fn insertGroceries(t: *TextDb) !void {
+    try t.insert(1, &.{ "title:Château Margaux", "category:alcohol/wine", "price:90" });
+    try t.insert(2, &.{ "title:Heineken Lager", "category:alcohol/beer", "price:2" });
+    try t.insert(3, &.{ "title:Non-Alcoholic Beer", "category:beverages/alcohol-free", "price:2" });
+    try t.insert(4, &.{ "title:Root Beer", "category:beverages/soda", "price:1" });
+    try t.insert(5, &.{ "title:Chicken Noodle Soup", "category:pantry/soup", "ingredient:meat/chicken", "price:3" });
+    try t.insert(6, &.{ "title:Tomato Soup", "category:pantry/soup", "price:3" });
+    try t.insert(7, &.{ "title:Frozen Chicken Nuggets", "category:frozen", "ingredient:meat/chicken", "price:2" });
+    try t.insert(8, &.{ "title:Rum Chocolates", "description:Dark chocolate with alcohol", "category:sweets/chocolate", "price:5" });
+    try t.insert(9, &.{ "title:Sugar Free Gum", "category:sweets/gum", "price:1" });
+    try t.insert(10, &.{ "title:Cane Sugar", "category:pantry/sugar", "price:2" });
+    try t.insert(11, &.{ "title:Basmati Rice", "category:pantry/rice", "price:4" });
+    try t.insert(13, &.{ "title:Coke Zero Cherry", "category:beverages/soda", "price:1" });
+    try t.insert(14, &.{ "title:No Name Ketchup", "category:pantry/ketchup", "price:1" });
+    try t.insert(15, &.{ "title:Mac and Cheese", "category:pantry/meals", "price:1" });
+    try t.insert(16, &.{ "title:Cheese Mac", "category:pantry/meals", "price:1" });
+    try t.insert(17, &.{ "title:Gum sugarless", "category:sweets/gum", "price:1" });
+    try t.db.update();
+}
+
+test "text: search" {
+    var t: TextDb = try .init();
+    defer t.deinit();
+    try insertGroceries(&t);
+
+    for (0..2) |round| {
+        if (round == 1) {
+            // what's loaded is what was built
+            try t.reopen();
+        }
+
+        // Wine and beer are alcohol, because their category says so. The
+        // chocolates mention it, after them. Non-alcoholic beer doesn't.
+        try t.expectSearch("alcohol", &.{ 2, 1, 8 });
+
+        // Lager is beer. Root beer and non-alcoholic beer are filed elsewhere.
+        try t.expectSearch("beer", &.{ 2, 4, 3 });
+        // unless that's what's asked for
+        try t.expectSearch("root beer", &.{4});
+        try t.expectSearch("alcohol free beer", &.{3});
+        try t.expectSearch("non-alcoholic", &.{3});
+
+        // every word: not nuggets, not tomato soup
+        try t.expectSearch("chicken soup", &.{5});
+        try t.expectSearch("chiken soup", &.{5});
+        try t.expectSearch("CHICKEN", &.{ 5, 7 });
+
+        try t.expectSearch("sugar", &.{10});
+        try t.expectSearch("sugar free", &.{ 17, 9 });
+
+        // words, not substrings: rice isn't ice
+        try t.expectSearch("ice", &.{});
+        try t.expectSearch("rice", &.{11});
+        // prefixes
+        try t.expectSearch("choc", &.{8});
+
+        // "zero" and "no" are names here, not negations
+        try t.expectSearch("cherry", &.{13});
+        try t.expectSearch("zero", &.{13});
+        try t.expectSearch("coke zero", &.{13});
+        try t.expectSearch("no name", &.{14});
+        try t.expectSearch("ketchup", &.{14});
+
+        // the phrase is in the title, around the words not searched for
+        try t.expectSearch("mac and cheese", &.{ 15, 16 });
+        try t.expectSearch("sugar free gum", &.{ 9, 17 });
+    }
+
+    {
+        // no document has both words: the ones with either
+        var result = try t.search("tomato nuggets");
+        defer result.deinit();
+        try testing.expectEqual(true, result.partial);
+        try testing.expectEqual(2, result.total);
+    }
+    {
+        // Only soup 5 has both words, but not in the frozen aisle: there,
+        // what has some of them.
+        var result = try t.db.query(testing.allocator, .{
+            .text = "chicken soup",
+            .clauses = &.{.{ .name = "category", .values = &.{"frozen"} }},
+            .limit = 10,
+        });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{7}, result.docs);
+        try testing.expectEqual(true, result.partial);
+    }
+    {
+        // A panel counts what selecting its value gives: pantry has soup 5,
+        // with both words. Frozen has the nuggets, with one of them.
+        var result = try t.db.query(testing.allocator, .{
+            .text = "chicken soup",
+            .clauses = &.{.{ .name = "category", .values = &.{"frozen"} }},
+            .facets = &.{.{ .name = "category" }},
+        });
+        defer result.deinit();
+        try expectValues(&.{.{ "pantry", 1 }}, result.facets[0]);
+    }
+    {
+        // nothing has either word in the gum aisle
+        var result = try t.db.query(testing.allocator, .{
+            .text = "chicken soup",
+            .clauses = &.{.{ .name = "category", .values = &.{"sweets/gum"} }},
+        });
+        defer result.deinit();
+        try testing.expectEqual(0, result.total);
+        try testing.expectEqual(false, result.partial);
+    }
+    {
+        // nothing to search for: as if there was no text, and it says so
+        var result = try t.search("the");
+        defer result.deinit();
+        try testing.expectEqual(16, result.total);
+        try testing.expectEqual(true, result.text_ignored);
+
+        var searched = try t.search("beer");
+        defer searched.deinit();
+        try testing.expectEqual(false, searched.text_ignored);
+    }
+    {
+        // with a sort: still by tier, then by price
+        var result = try t.db.query(testing.allocator, .{ .text = "beer", .sort = .{ .field = "price", .desc = true }, .limit = 10 });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, result.docs);
+    }
+    {
+        // and paged
+        var result = try t.db.query(testing.allocator, .{ .text = "beer", .offset = 1, .limit = 1 });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{4}, result.docs);
+        try testing.expectEqual(3, result.total);
+    }
+    {
+        // the text is a clause: it's in the facet counts, even disjunctive ones
+        var result = try t.db.query(testing.allocator, .{
+            .text = "chicken",
+            .clauses = &.{.{ .name = "category", .values = &.{"pantry"} }},
+            .facets = &.{.{ .name = "category" }},
+            .limit = 10,
+        });
+        defer result.deinit();
+        try testing.expectEqualSlices(u32, &.{5}, result.docs);
+        try expectValues(&.{ .{ "frozen", 1 }, .{ "pantry", 1 } }, result.facets[0]);
+    }
+
+    // changes
+    try patch(t.db, 6, .{ .add = &.{"title:Chicken Tomato Soup"} });
+    try t.db.deleteDocument(5);
+    // a new category is a new label
+    try t.insert(12, &.{ "title:Fizz", "category:beverages/cola" });
+    try t.db.update();
+    for (0..2) |round| {
+        if (round == 1) try t.reopen();
+        try t.expectSearch("chicken soup", &.{6});
+        try t.expectSearch("tomato", &.{6});
+        try t.expectSearch("cola", &.{12});
+    }
+
+    // removing the text removes it from the index
+    try patch(t.db, 12, .{ .remove = &.{"title:"} });
+    try t.db.update();
+    try t.expectSearch("fizz", &.{});
+    try t.expectSearch("cola", &.{12});
+}
+
+test "text: a stored empty facet name isn't a trigram" {
+    const Storage = @import("Storage.zig");
+    const schema: Snapshot.Schema = .{ .hierarchy_sep = sep, .text_fields = &.{"title"} };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    // as a document written before the empty name was reserved
+    for ([_][]const u8{ "\x00zzz", "title\x00ab", "store\x00us" }) |key| {
+        var len: [2]u8 = undefined;
+        std.mem.writeInt(u16, &len, @intCast(key.len), .little);
+        try buf.appendSlice(testing.allocator, &len);
+        try buf.appendSlice(testing.allocator, key);
+    }
+
+    var expanded: Storage.FacetKeys.Expanded = .{};
+    defer expanded.deinit(testing.allocator);
+    const keys: Storage.FacetKeys = .{ .buf = buf.items };
+    try keys.expand(testing.allocator, &expanded, &schema);
+    // the title's one trigram and the store
+    try expectEqualStringLists(&.{ "\x00\x01ab", "store\x00us" }, expanded.keys.items);
+
+    // without text fields, it's a facet like any other
+    const plain: Snapshot.Schema = .{ .hierarchy_sep = sep };
+    try keys.expand(testing.allocator, &expanded, &plain);
+    try expectEqualStringLists(&.{ "\x00zzz", "store\x00us", "title\x00ab" }, expanded.keys.items);
+}
+
+test "text: without text fields, the empty facet name is a facet" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    try t.insert(1, &.{ ":x", "store:us" });
+    try t.insert(2, &.{ ":y", "store:us" });
+    try t.db.update();
+    try t.reopen();
+
+    var result = try t.db.query(testing.allocator, .{
+        .clauses = &.{.{ .name = "", .values = &.{"x"} }},
+        .facets = &.{.{ .name = "" }},
+        .limit = 10,
+    });
+    defer result.deinit();
+    try testing.expectEqualSlices(u32, &.{1}, result.docs);
+    try expectValues(&.{ .{ "x", 1 }, .{ "y", 1 } }, result.facets[0]);
+
+    var it = try t.db.children("", "");
+    defer it.deinit();
+    try testing.expectEqual("x", it.next().?.value);
+}
+
+test "query: selectFirst" {
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    const lessThan = std.sort.asc(u32);
+    for (0..200) |_| {
+        var items: [300]u32 = undefined;
+        const len = random.uintAtMost(usize, items.len);
+        for (items[0..len]) |*item| item.* = random.uintLessThan(u32, 50);
+        var sorted = items;
+        std.mem.sortUnstable(u32, sorted[0..len], {}, lessThan);
+        const n = random.uintAtMost(usize, len);
+        try testing.expectEqualSlices(u32, sorted[0..n], Query.selectFirst(u32, items[0..len], n, {}, lessThan));
+    }
+}
+
+test "text: a facet with the empty name from before can be removed" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    try t.insert(1, &.{ ":x", "store:us" });
+    try t.db.update();
+
+    // with text fields, it can't be added, but it can be removed
+    t.db.deinit();
+    t.db = try fdb.Database.init(std.testing.io, testing.allocator, .{ .db_path = t.path, .hierarchy_sep = sep, .text_fields = &.{"title"} });
+    try testing.expectError(error.InvalidFacetName, patch(t.db, 1, .{ .add = &.{":y"} }));
+    try patch(t.db, 1, .{ .remove = &.{":"} });
+    try t.db.update();
+
+    try t.reopen();
+    var result = try t.db.query(testing.allocator, .{ .facets = &.{.{ .name = "" }}, .clauses = &.{.{ .name = "store", .values = &.{"us"} }} });
+    defer result.deinit();
+    try testing.expectEqual(1, result.total);
+    try testing.expectEqual(0, result.facets[0].values.len);
+}
+
+test "text: a word that names a label isn't a typo" {
+    var t: TextDb = try .init();
+    defer t.deinit();
+    // "soda" is only a category, "sofa" is in many titles: one edit apart
+    try t.insert(1, &.{ "title:Fizz", "category:beverages/soda" });
+    for (2..30) |id| try t.insert(@intCast(id), &.{ "title:Sofa cushion", "category:home" });
+    try t.db.update();
+    try t.expectSearch("soda", &.{1});
+}
+
+test "text: a config with only text fields is freed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path}, 0);
+    defer testing.allocator.free(path);
+    // nothing else allocates the config's arena first
+    const db = try fdb.Database.init(std.testing.io, testing.allocator, .{ .db_path = path, .text_fields = &.{"title"} });
+    db.deinit();
+}
+
+test "text: invalid" {
+    var t: TextDb = try .init();
+    defer t.deinit();
+
+    // The empty facet name is reserved for the text index.
+    try testing.expectError(error.InvalidFacetName, t.insert(1, &.{":x"}));
+    try testing.expectError(error.InvalidFacetName, t.db.query(testing.allocator, .{ .clauses = &.{.{ .name = "", .values = &.{"\x01ab"} }} }));
+    try testing.expectError(error.IsolatedFacet, t.db.query(testing.allocator, .{ .facets = &.{.{ .name = "" }} }));
+
+    try testing.expectError(error.InvalidFacetName, t.db.children("", ""));
+
+    // text needs text fields: ignoring it would look like everything matched
+    var plain: TestDb = try .init();
+    defer plain.deinit();
+    try testing.expectError(error.NoTextFields, plain.db.query(testing.allocator, .{ .text = "beer" }));
+
+    var many: [fts.max_fields + 1][]const u8 = undefined;
+    var names: [many.len][8]u8 = undefined;
+    for (&many, &names, 0..) |*m, *n, i| m.* = try std.fmt.bufPrint(n, "t{d}", .{i});
+    try testing.expectError(error.TooManyTextFields, fdb.Database.init(std.testing.io, testing.allocator, .{
+        .db_path = t.path,
+        .hierarchy_sep = sep,
+        .text_fields = &many,
+    }));
+
+    // a facet is one thing
+    for ([_]fdb.Config{
+        .{ .db_path = t.path, .text_fields = &.{""} },
+        .{ .db_path = t.path, .text_fields = &.{ "title", "title" } },
+        .{ .db_path = t.path, .text_fields = &.{"title"}, .sort_fields = &.{"title"} },
+        .{ .db_path = t.path, .text_fields = &.{"title"}, .text_categories = &.{"title"} },
+        .{ .db_path = t.path, .text_fields = &.{"title"}, .text_attributes = &.{"title"} },
+        .{ .db_path = t.path, .text_fields = &.{"title"}, .text_categories = &.{""} },
+        .{ .db_path = t.path, .text_fields = &.{"title"}, .text_attributes = &.{"price"}, .sort_fields = &.{"price"} },
+        .{ .db_path = t.path, .text_fields = &.{"title"}, .text_categories = &.{"category"}, .text_attributes = &.{"category"} },
+        .{ .db_path = t.path, .text_fields = &.{"title"}, .text_categories = &.{ "category", "category" } },
+        .{ .db_path = t.path, .text_categories = &.{"category"} },
+        .{ .db_path = t.path, .text_attributes = &.{"diet"} },
+    }) |config| {
+        try testing.expectError(error.InvalidTextFields, fdb.Database.init(std.testing.io, testing.allocator, config));
+    }
+
+    // trigrams can't be split by the hierarchy separator
+    try testing.expectError(error.InvalidHierarchySep, fdb.Database.init(std.testing.io, testing.allocator, .{
+        .db_path = t.path,
+        .hierarchy_sep = 'a',
+        .text_fields = &.{"title"},
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// The text index against a model: random documents, patches, deletes and
+// reloads. Every document's analyzed text, every trigram set and the labels
+// must be what the model says. And searching must find exactly what checking
+// every document finds: the candidates never miss a match.
+// ---------------------------------------------------------------------------
+const text_words = [_][]const u8{
+    "Chicken",     "chiken",     "Soup",  "Tomato",     "Beer",   "Root",   "Non-Alcoholic", "alcohol",    "free",    "Sugar",
+    "Zero",        "No",         "Name",  "Coke",       "Cherry", "0.0%",   "5.0%",
+    "Bière",
+    "sans",        "alcool",
+    "ŠKODA",
+    "МОЛОКО",
+    "Gluten-Free", "bread",      "Rice",  "Ice",        "tea",    "teapot", "Teas",          "with",       "nuggets", "Alkoholfrei",
+    "chickens",    "free range", "1,000", "Cuba Libre", "Chick",  "Chick",  "caf\xE9/bar",   "caf\xE9 au",
+};
+const text_categories = [_][]const u8{ "alcohol/beer", "alcohol/wine", "beverages/alcohol-free", "beverages/soda", "pantry/soup", "pantry/rice", "frozen", "sweets/gum", "tea/green" };
+const text_ingredients = [_][]const u8{ "meat/chicken", "vegetable/tomato", "grain/rice" };
+const text_queries = [_][]const u8{
+    "chicken",     "chiken soup",   "beer",    "root beer", "alcohol",   "alcohol free", "non alcoholic beer", "sugar",
+    "zero sugar",  "cherry",        "rice",    "ice",       "tea",       "skoda",
+    "молоко",
+    "tomato soup", "soup nuggets",
+    "bière sans alcool",
+    "gluten",      "chickens soup", "teapots", "wine",      "green tea", "chiken",       "chick",              "bar",
+    "au",
+};
+
+const TextModelDoc = struct {
+    exists: bool = false,
+    title: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    category: ?usize = null,
+    ingredient: ?usize = null,
+
+    fn hasFacets(self: TextModelDoc) bool {
+        return self.title != null or self.description != null or self.category != null or self.ingredient != null;
+    }
+};
+
+fn randomText(src: Source, arena: Allocator) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..1 + src.below(4)) |i| {
+        if (i != 0) try buf.append(arena, ' ');
+        try buf.appendSlice(arena, text_words[src.below(text_words.len)]);
+    }
+    return buf.items;
+}
+
+fn textDocId(slot: usize) u32 {
+    // dense, then spread out
+    return @intCast(if (slot < 60) slot else 3000 + slot * 11);
+}
+
+const text_slots = 80;
+
+fn randomTextDoc(src: Source, arena: Allocator) !TextModelDoc {
+    var doc: TextModelDoc = .{ .exists = true };
+    if (src.chance(90)) doc.title = try randomText(src, arena);
+    if (src.chance(30)) doc.description = try randomText(src, arena);
+    if (src.chance(80)) doc.category = src.below(text_categories.len);
+    if (src.chance(30)) doc.ingredient = src.below(text_ingredients.len);
+    if (doc.hasFacets() == false) doc.category = 0;
+    return doc;
+}
+
+fn insertTextDoc(t: *TextDb, arena: Allocator, slot: usize, doc: TextModelDoc) !void {
+    var facets: std.ArrayList([]const u8) = .empty;
+    if (doc.title) |v| try facets.append(arena, try std.fmt.allocPrint(arena, "title:{s}", .{v}));
+    if (doc.description) |v| try facets.append(arena, try std.fmt.allocPrint(arena, "description:{s}", .{v}));
+    if (doc.category) |c| try facets.append(arena, try std.fmt.allocPrint(arena, "category:{s}", .{text_categories[c]}));
+    if (doc.ingredient) |c| try facets.append(arena, try std.fmt.allocPrint(arena, "ingredient:{s}", .{text_ingredients[c]}));
+    try t.insert(textDocId(slot), facets.items);
+}
+
+// replaces or removes the title, or moves it to another category
+fn patchTextDoc(t: *TextDb, src: Source, arena: Allocator, slot: usize, doc: *TextModelDoc) !void {
+    var p: TestPatch = .{};
+    switch (src.below(3)) {
+        0 => {
+            const title = try randomText(src, arena);
+            p.add = try arena.dupe([]const u8, &.{try std.fmt.allocPrint(arena, "title:{s}", .{title})});
+            doc.title = title;
+        },
+        1 => {
+            p.remove = &.{"title:"};
+            doc.title = null;
+        },
+        else => {
+            const c = src.below(text_categories.len);
+            p.remove = &.{"category:"};
+            p.add = try arena.dupe([]const u8, &.{try std.fmt.allocPrint(arena, "category:{s}", .{text_categories[c]})});
+            doc.category = c;
+        },
+    }
+    doc.exists = doc.hasFacets();
+    if (doc.exists == false) doc.* = .{};
+    try patch(t.db, textDocId(slot), p);
+}
+
+fn verifyText(t: *TextDb, model: []const TextModelDoc) !void {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+    const snapshot = t.db.current.get();
+
+    var analyzer: fts.Analyzer = .{};
+    defer analyzer.deinit(testing.allocator);
+    var encoded: std.ArrayList(u8) = .empty;
+    defer encoded.deinit(testing.allocator);
+    var keys: std.ArrayList(u8) = .empty;
+    defer keys.deinit(testing.allocator);
+
+    // ---- every document's analyzed text, and the trigram sets ----
+    var trigrams: std.StringArrayHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+    for (model, 0..) |doc, slot| {
+        const id = textDocId(slot);
+        encoded.clearRetainingCapacity();
+        if (doc.exists) {
+            try fts.encode(testing.allocator, &analyzer, &.{ doc.title orelse "", doc.description orelse "" }, &encoded);
+        }
+        try testing.expectEqualSlices(u8, encoded.items, snapshot.docText(id));
+
+        keys.clearRetainingCapacity();
+        try fts.trigramKeys(testing.allocator, encoded.items, &keys);
+        var i: usize = 0;
+        while (i < keys.items.len) : (i += 4) {
+            const gop = try trigrams.getOrPut(arena, try arena.dupe(u8, keys.items[i..][0..4]));
+            if (gop.found_existing == false) gop.value_ptr.* = .empty;
+            const list = gop.value_ptr;
+            // a document's words can share trigrams
+            if (list.items.len == 0 or list.items[list.items.len - 1] != id) try list.append(arena, id);
+        }
+    }
+    for (trigrams.keys(), trigrams.values()) |key, docs| {
+        const set = snapshot.get(key) orelse return error.TrigramNotFound;
+        try expectSet(set, docs.items);
+    }
+    const facet_children: usize = if (snapshot.find(fts.facet)) |id| snapshot.children(id).len else 0;
+    try testing.expectEqual(trigrams.count(), facet_children);
+
+    // ---- labels: the words of every category and ingredient value ----
+    var expected: std.ArrayList([]const u8) = .empty;
+    var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (model) |doc| {
+        if (doc.exists == false) continue;
+        if (doc.category) |c| try addPaths(arena, &paths, "category", text_categories[c]);
+        if (doc.ingredient) |c| try addPaths(arena, &paths, "ingredient", text_ingredients[c]);
+    }
+    for (paths.keys()) |path| {
+        const name_end = std.mem.indexOfScalar(u8, path, 0).?;
+        const kind: []const u8 = if (std.mem.eql(u8, path[0..name_end], "category")) "category" else "attribute";
+        const last = path[(std.mem.lastIndexOfAny(u8, path, "/\x00").?) + 1 ..];
+        encoded.clearRetainingCapacity();
+        try encoded.appendSlice(testing.allocator, &.{ 0, 0 });
+        try analyzer.field(testing.allocator, &encoded, 0, last);
+        var words: fts.Words = .init(encoded.items);
+        while (words.next()) |w| {
+            if (fts.isLabelWord(w.text) == false) continue;
+            try expected.append(arena, try std.fmt.allocPrint(arena, "{s} {s}{s} {s}", .{ kind, if (w.neg) "!" else "", w.text, path }));
+        }
+    }
+    var actual: std.ArrayList([]const u8) = .empty;
+    if (snapshot.labels) |labels| {
+        for (labels.entries()) |entry| {
+            try actual.append(arena, try std.fmt.allocPrint(arena, "{s} {s}{s} {s}", .{ @tagName(entry.kind), if (entry.neg) "!" else "", labels.text(entry), snapshot.set(entry.slot).name() }));
+        }
+    }
+    const lessThan = struct {
+        fn f(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.f;
+    std.mem.sortUnstable([]const u8, expected.items, {}, lessThan);
+    std.mem.sortUnstable([]const u8, actual.items, {}, lessThan);
+    try expectEqualStringLists(expected.items, actual.items);
+
+    // ---- searching finds what checking every document finds ----
+    for (text_queries) |q| {
+        errdefer std.debug.print("query: {s}\n", .{q});
+        var result = try t.db.query(testing.allocator, .{ .text = q, .limit = 1000 });
+        defer result.deinit();
+
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const found = (try fts.searchEverything(testing.allocator, scratch.allocator(), result.snapshot, &t.db.schema, q, .{})) orelse {
+            try testing.expectEqual(snapshot.docCount(), result.total);
+            continue;
+        };
+        defer found.matches.destroy(testing.allocator);
+
+        try testing.expectEqual(found.partial, result.partial);
+        try testing.expectEqual(found.hits.len, result.total);
+        const docs = try arena.dupe(u32, result.docs);
+        std.mem.sortUnstable(u32, docs, {}, std.sort.asc(u32));
+        for (found.hits, docs) |hit, doc| try testing.expectEqual(hit.doc, doc);
+
+        // a page is the same part of every result, however it's picked
+        var page = try t.db.query(testing.allocator, .{ .text = q, .offset = 2, .limit = 3 });
+        defer page.deinit();
+        try testing.expectEqual(result.total, page.total);
+        try testing.expectEqualSlices(u32, result.docs[@min(2, result.docs.len)..@min(5, result.docs.len)], page.docs);
+
+        // A panel's counts are what selecting each value gives, even when the
+        // text falls back to any word for some of them.
+        for ([_][]const u8{ "alcohol", "beverages", "pantry", "frozen" }) |clause| {
+            var faceted = try t.db.query(testing.allocator, .{
+                .text = q,
+                .clauses = &.{.{ .name = "category", .values = &.{clause} }},
+                .facets = &.{.{ .name = "category" }},
+            });
+            defer faceted.deinit();
+            for (faceted.facets[0].values) |value| {
+                var selected = try t.db.query(testing.allocator, .{
+                    .text = q,
+                    .clauses = &.{.{ .name = "category", .values = &.{value.value} }},
+                });
+                defer selected.deinit();
+                errdefer std.debug.print("{s} in {s}, {s}: {d} counted, {d} selected\n", .{ q, clause, value.value, value.count, selected.total });
+                try testing.expectEqual(value.count, selected.total);
+            }
+        }
+
+        // in tiers
+        for (result.docs[0..result.docs.len -| 1], result.docs[@min(1, result.docs.len)..]) |a, b| {
+            const ha = findHit(found.hits, a);
+            const hb = findHit(found.hits, b);
+            try testing.expectEqual(true, fts.Hit.tierOrder(ha, hb) != .gt);
+        }
+    }
+}
+
+fn findHit(hits: []const fts.Hit, doc: u32) fts.Hit {
+    for (hits) |hit| {
+        if (hit.doc == doc) return hit;
+    }
+    unreachable;
+}
+
+// name\x00value of the value and its ancestors
+fn addPaths(arena: Allocator, paths: *std.StringArrayHashMapUnmanaged(void), name: []const u8, value: []const u8) !void {
+    var end: usize = 0;
+    while (end <= value.len) : (end += 1) {
+        if (end != value.len and value[end] != '/') continue;
+        try paths.put(arena, try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ name, value[0..end] }), {});
+    }
+}
+
+fn expectEqualStringLists(expected: []const []const u8, actual: []const []const u8) !void {
+    errdefer {
+        std.debug.print("expected:\n", .{});
+        for (expected) |e| std.debug.print("  {s}\n", .{e});
+        std.debug.print("actual:\n", .{});
+        for (actual) |a| std.debug.print("  {s}\n", .{a});
+    }
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
+}
+
+test "text: random updates and reloads against a model" {
+    for (0..3) |seed| {
+        errdefer std.debug.print("seed: {d}\n", .{seed});
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const src: Source = .{ .random = prng.random() };
+
+        var t: TextDb = try .init();
+        defer t.deinit();
+        var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_instance.deinit();
+        const arena = arena_instance.allocator();
+
+        var model: [text_slots]TextModelDoc = @splat(.{});
+        for (0..25) |step| {
+            const changes = if (src.chance(10)) text_slots else 1 + src.below(12);
+            for (0..changes) |_| {
+                const slot = src.below(text_slots);
+                const doc = &model[slot];
+                if (doc.exists and src.chance(25)) {
+                    try t.db.deleteDocument(textDocId(slot));
+                    doc.* = .{};
+                } else if (doc.exists and src.chance(50)) {
+                    try patchTextDoc(&t, src, arena, slot, doc);
+                } else {
+                    doc.* = try randomTextDoc(src, arena);
+                    try insertTextDoc(&t, arena, slot, doc.*);
+                }
+            }
+            try t.db.update();
+            if (step % 4 == 3) try t.reopen();
+            try verifyText(&t, &model);
+        }
+    }
 }

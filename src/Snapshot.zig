@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const paged = @import("paged.zig");
+const text = @import("text.zig");
 const tuning = @import("tuning.zig");
 pub const Set = @import("Set.zig").Set;
 pub const Sorted = @import("Sorted.zig");
@@ -15,6 +16,8 @@ const Allocator = std.mem.Allocator;
 //   forward: doc id => slot ids (in chunks)
 //   sorts: doc id => value (in pages), and doc ids ordered by value (in leaves)
 //   keys: doc id => the document's key (in pages, mapped id mode only)
+//   texts: doc id => the document's analyzed text (in pages, see text.zig)
+//   labels: the words of the facet values text searches (see text.zig)
 const Snapshot = @This();
 
 // On its own cache line, every query writes to it.
@@ -36,6 +39,9 @@ sorts: []const Sorted = &.{},
 keys: Keys = .{},
 // Every doc id with a key is less than this
 doc_len: u32 = 0,
+// Config.text_fields only (empty otherwise)
+texts: Texts = .{},
+labels: ?*const text.Labels = null,
 
 // Set when the next generation is published. This snapshot holds a reference
 // to the next one, so that generations are reclaimed in order
@@ -52,6 +58,28 @@ pub const Schema = struct {
     hierarchy_sep: u8 = 0,
     isolated: []const []const u8 = &.{},
     sort_fields: []const []const u8 = &.{},
+    text_fields: []const []const u8 = &.{},
+    text_categories: []const []const u8 = &.{},
+    text_attributes: []const []const u8 = &.{},
+
+    pub fn textField(self: *const Schema, name: []const u8) ?usize {
+        for (self.text_fields, 0..) |field, i| {
+            if (std.mem.eql(u8, field, name)) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    // Is it a facet whose values are text labels?
+    pub fn isLabelFacet(self: *const Schema, name: []const u8) bool {
+        for ([_][]const []const u8{ self.text_categories, self.text_attributes }) |names| {
+            for (names) |n| {
+                if (std.mem.eql(u8, n, name)) return true;
+            }
+        }
+        return false;
+    }
 
     pub fn sortField(self: *const Schema, name: []const u8) ?usize {
         for (self.sort_fields, 0..) |field, i| {
@@ -62,7 +90,17 @@ pub const Schema = struct {
         return null;
     }
 
+    // With text fields, the empty name is the text index's facet: its
+    // values are trigrams. Without them, it's a facet like any other.
+    pub fn reservesEmptyName(self: *const Schema) bool {
+        return self.text_fields.len != 0;
+    }
+
+    // The text index's trigrams (see reservesEmptyName) always are.
     pub fn isIsolated(self: *const Schema, name: []const u8) bool {
+        if (name.len == 0 and self.reservesEmptyName()) {
+            return true;
+        }
         for (self.isolated) |pattern| {
             if (matches(pattern, name)) {
                 return true;
@@ -71,8 +109,12 @@ pub const Schema = struct {
         return false;
     }
 
-    // key is a set's ("name\x00value")
+    // key is a set's ("name\x00value"). The text index's trigrams (see
+    // reservesEmptyName) always are.
     pub fn isIsolatedKey(self: *const Schema, key: []const u8) bool {
+        if (key.len != 0 and key[0] == 0 and self.reservesEmptyName()) {
+            return true;
+        }
         if (self.isolated.len == 0) {
             return false;
         }
@@ -104,6 +146,7 @@ const Slot = struct {
 
 pub const Slots = paged.Paged(Slot, tuning.slot_page_bits, .{});
 pub const Keys = paged.Paged(?*const DocKey, tuning.key_page_bits, null);
+pub const Texts = paged.Paged(?*const DocKey, tuning.key_page_bits, null);
 
 // The slot id of a set ("facet\x00value") or of a facet ("facet")
 pub fn find(self: *const Snapshot, name: []const u8) ?u32 {
@@ -130,6 +173,12 @@ pub fn children(self: *const Snapshot, id: u32) []const u32 {
 pub fn docKey(self: *const Snapshot, doc: u32) ?[]const u8 {
     const key = self.keys.get(doc) orelse return null;
     return key.bytes();
+}
+
+// The document's analyzed text (see text.Words), "" if it has none.
+pub fn docText(self: *const Snapshot, doc: u32) []const u8 {
+    const t = self.texts.get(doc) orelse return "";
+    return t.bytes();
 }
 
 pub fn docCount(self: *const Snapshot) u32 {
@@ -210,6 +259,19 @@ pub fn destroy(self: *Snapshot) void {
         }
     }
     self.keys.destroy(allocator);
+
+    for (self.texts.pages) |maybe_page| {
+        const page = maybe_page orelse continue;
+        for (page) |maybe_text| {
+            if (maybe_text) |t| {
+                t.destroy(allocator);
+            }
+        }
+    }
+    self.texts.destroy(allocator);
+    if (self.labels) |labels| {
+        labels.destroy(allocator);
+    }
 
     self.all.destroy(allocator);
     self.ref.store(0, .release);
@@ -341,7 +403,8 @@ pub const Children = extern struct {
     }
 };
 
-// A document's key. A single allocation: the bytes follow the header.
+// A document's key, or its analyzed text. A single allocation: the bytes
+// follow the header.
 pub const DocKey = extern struct {
     len: u32,
 

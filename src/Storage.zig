@@ -2,6 +2,7 @@ const std = @import("std");
 const fdb = @import("facetdb");
 const Sqlite = @import("Sqlite.zig");
 
+const text = @import("text.zig");
 const Sorted = @import("Sorted.zig");
 const Schema = @import("Snapshot.zig").Schema;
 const Transition = @import("Transition.zig");
@@ -661,11 +662,11 @@ const PendingDocumentIterator = struct {
         self.removeMatching(name, if (value.len == 0) null else value);
     }
 
-    // A sort field has one value, which an add replaces. Otherwise, adding a
-    // value the document already has does nothing.
+    // A sort field or a text field has one value, which an add replaces.
+    // Otherwise, adding a value the document already has does nothing.
     fn addFacet(self: *PendingDocumentIterator, key: []const u8) !void {
         const name, const value = try splitKey(key);
-        if (self.schema.sortField(name) != null) {
+        if (self.schema.sortField(name) != null or self.schema.textField(name) != null) {
             self.removeMatching(name, null);
         } else {
             for (self.keys.items) |existing| {
@@ -782,6 +783,9 @@ pub const FacetKeys = struct {
 
         try out.values.resize(allocator, schema.sort_fields.len);
         @memset(out.values.items, Sorted.missing);
+        try out.texts.resize(allocator, schema.text_fields.len);
+        @memset(out.texts.items, "");
+        out.text.clearRetainingCapacity();
 
         // Keys with empty segments are rebuilt in scratch. They're never longer
         // than the raw key.
@@ -793,10 +797,22 @@ pub const FacetKeys = struct {
             // it's easier.
             const name_end = std.mem.indexOfScalar(u8, key, 0) orelse return error.InvalidData;
             const value = key[name_end + 1 ..];
+            if (name_end == 0 and schema.reservesEmptyName()) {
+                // A document stored without text fields (or before the empty
+                // name was reserved) can have it. Indexed, it would pass for
+                // one of the text index's trigrams.
+                continue;
+            }
 
             if (schema.sort_fields.len != 0) {
                 if (schema.sortField(key[0..name_end])) |field| {
                     out.values.items[field] = Sorted.parse(value);
+                    continue;
+                }
+            }
+            if (schema.text_fields.len != 0) {
+                if (schema.textField(key[0..name_end])) |field| {
+                    out.texts.items[field] = value;
                     continue;
                 }
             }
@@ -822,6 +838,18 @@ pub const FacetKeys = struct {
                 first = false;
                 scratch.appendSliceAssumeCapacity(segment);
                 try out.keys.append(allocator, scratch.items[start..]);
+            }
+        }
+
+        if (schema.text_fields.len != 0) {
+            // The trigram keys are in their own buffer, which can't move once
+            // the keys point into it.
+            try text.encode(allocator, &out.analyzer, out.texts.items, &out.text);
+            out.trigrams.clearRetainingCapacity();
+            try text.trigramKeys(allocator, out.text.items, &out.trigrams);
+            var i: usize = 0;
+            while (i < out.trigrams.items.len) : (i += 4) {
+                try out.keys.append(allocator, out.trigrams.items[i..][0..4]);
             }
         }
 
@@ -874,15 +902,24 @@ pub const FacetKeys = struct {
         scratch: std.ArrayList(u8) = .empty,
         // one per sort field
         values: std.ArrayList(f64) = .empty,
+        // one per text field, and what they're analyzed into
+        texts: std.ArrayList([]const u8) = .empty,
+        text: std.ArrayList(u8) = .empty,
+        trigrams: std.ArrayList(u8) = .empty,
+        analyzer: text.Analyzer = .{},
 
         pub fn deinit(self: *Expanded, allocator: Allocator) void {
             self.keys.deinit(allocator);
             self.scratch.deinit(allocator);
             self.values.deinit(allocator);
+            self.texts.deinit(allocator);
+            self.text.deinit(allocator);
+            self.trigrams.deinit(allocator);
+            self.analyzer.deinit(allocator);
         }
 
         pub fn doc(self: *const Expanded) Transition.Doc {
-            return .{ .keys = self.keys.items, .values = self.values.items };
+            return .{ .keys = self.keys.items, .values = self.values.items, .text = self.text.items };
         }
     };
 };

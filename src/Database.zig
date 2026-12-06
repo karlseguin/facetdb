@@ -1,6 +1,7 @@
 const std = @import("std");
 const fdb = @import("facetdb");
 
+const text = @import("text.zig");
 const Query = @import("Query.zig");
 const Sorted = @import("Sorted.zig");
 const Builder = @import("Builder.zig");
@@ -36,10 +37,14 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
 
     const aa = arena.allocator();
 
-    const sort_fields = try aa.alloc([]const u8, config.sort_fields.len);
-    for (sort_fields, config.sort_fields) |*field, name| {
-        field.* = try aa.dupe(u8, name);
+    const sort_fields = try dupeAll(aa, config.sort_fields);
+    if (config.text_fields.len != 0 and text.validSeparator(config.hierarchy_sep) == false) {
+        return error.InvalidHierarchySep;
     }
+    if (config.text_fields.len > text.max_fields) {
+        return error.TooManyTextFields;
+    }
+    try validateText(config);
 
     const isolated = try aa.alloc([]const u8, config.isolated.len);
     for (isolated, config.isolated) |*pattern, source| {
@@ -48,7 +53,11 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
         }
         pattern.* = try aa.dupe(u8, source);
     }
+    const text_fields = try dupeAll(aa, config.text_fields);
+    const text_categories = try dupeAll(aa, config.text_categories);
+    const text_attributes = try dupeAll(aa, config.text_attributes);
 
+    // Copies the arena's state: nothing may allocate from aa after this.
     self.* = .{
         .io = io,
         .arena = arena,
@@ -59,6 +68,9 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
         .schema = .{
             .isolated = isolated,
             .sort_fields = sort_fields,
+            .text_fields = text_fields,
+            .text_categories = text_categories,
+            .text_attributes = text_attributes,
             .hierarchy_sep = config.hierarchy_sep,
         },
     };
@@ -71,6 +83,48 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
 
     try self.builder.load();
     return self;
+}
+
+// A facet is one thing: a set, a sort field, text, or labels (which are sets).
+fn validateText(config: fdb.Config) !void {
+    const contains = struct {
+        fn f(list: []const []const u8, name: []const u8) usize {
+            var n: usize = 0;
+            for (list) |s| n += @intFromBool(std.mem.eql(u8, s, name));
+            return n;
+        }
+    }.f;
+    for (config.text_fields) |name| {
+        if (name.len == 0 or contains(config.text_fields, name) != 1 or contains(config.sort_fields, name) != 0) {
+            return error.InvalidTextFields;
+        }
+        if (contains(config.text_categories, name) != 0 or contains(config.text_attributes, name) != 0) {
+            return error.InvalidTextFields;
+        }
+    }
+    for ([_][]const []const u8{ config.text_categories, config.text_attributes }) |names| {
+        for (names) |name| {
+            if (name.len == 0 or contains(config.sort_fields, name) != 0) {
+                return error.InvalidTextFields;
+            }
+            // a category or an attribute, once: its words are labels once
+            if (contains(config.text_categories, name) + contains(config.text_attributes, name) != 1) {
+                return error.InvalidTextFields;
+            }
+        }
+        // labels are only searched with text fields (Query.text needs them)
+        if (names.len != 0 and config.text_fields.len == 0) {
+            return error.InvalidTextFields;
+        }
+    }
+}
+
+fn dupeAll(allocator: Allocator, list: []const []const u8) ![]const []const u8 {
+    const out = try allocator.alloc([]const u8, list.len);
+    for (out, list) |*o, s| {
+        o.* = try allocator.dupe(u8, s);
+    }
+    return out;
 }
 
 // assumes no more threads are using the database, and that every Result
@@ -112,6 +166,10 @@ pub fn query(self: *Database, allocator: Allocator, q: Query) !Query.Result {
 // The direct children of a node, sorted by name. value "" is the facet's top
 // level.
 pub fn children(self: *Database, name: []const u8, value: []const u8) !ChildIterator {
+    if (name.len == 0 and self.schema.reservesEmptyName()) {
+        // The empty name is the text index's facet, whose values are trigrams.
+        return error.InvalidFacetName;
+    }
     const snapshot = self.current.acquire();
     errdefer snapshot.release();
 
@@ -151,9 +209,9 @@ fn insert(self: *Database, doc: *const Storage.DocRef, facets: fdb.Facets) !void
 
 // Queues changes to the document's facets. It isn't visible until update.
 // Removes are applied first and an empty value removes every value of that
-// facet. Sorted fields are always unique, so adding one replaces the old one
-// (if there is any). If the document doesn't exist, it's created. If it has no
-// more facets, it's deleted.
+// facet. Sort fields and text fields have one value, so adding one replaces the
+// old one (if there is any). If the document doesn't exist, it's created. If it
+// has no more facets, it's deleted.
 pub fn patchDocument(self: *Database, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
     try self.expectMode(.raw);
     try self.patch(&.fromId(id), add, remove);
@@ -177,12 +235,22 @@ fn expectMode(self: *const Database, mode: fdb.IdMode) !void {
     }
 }
 
-fn validate(self: *const Database, facets: fdb.Facets, check_sort_values: bool) !void {
+// adding: facets that are inserted or added, not removed
+fn validate(self: *const Database, facets: fdb.Facets, adding: bool) !void {
     for (facets.ptr[0..facets.len]) |facet| {
         if (@as(usize, facet.name.len) + 1 + facet.value.len > std.math.maxInt(u16)) {
             return error.FacetTooLong;
         }
-        if (check_sort_values == false or self.schema.sort_fields.len == 0) {
+        if (adding == false) {
+            // Removing is always fine: even an empty name, from before it
+            // was reserved.
+            continue;
+        }
+        if (facet.name.len == 0 and self.schema.reservesEmptyName()) {
+            // The empty name is reserved for the text index's trigrams.
+            return error.InvalidFacetName;
+        }
+        if (self.schema.sort_fields.len == 0) {
             continue;
         }
         if (self.schema.sortField(facet.name.ptr[0..facet.name.len]) != null) {

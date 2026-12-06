@@ -9,6 +9,25 @@ id_mode: fdb.IdMode = .raw,
 // and they can be used to sort the query results
 sort_fields: []const []const u8 = &.{},
 
+// Full text search (Query.text, see text.zig). Facets with these names are
+// text to search, not sets. Like a sort field, a document has one value per
+// field (adding one replaces it). The first is the title: what the document
+// is called. hierarchy_sep must be 0 or an ASCII byte from 0x03 to 0x7F that
+// isn't a letter or a digit (InvalidHierarchySep). At most 127 fields
+// (TooManyTextFields). A text field can't be empty, repeated, a sort field or
+// one of text_categories and text_attributes. Those can't be empty, repeated,
+// in both lists, sort fields, or given without text fields
+// (InvalidTextFields). The empty facet name is reserved for the text index
+// (InvalidFacetName).
+text_fields: []const []const u8 = &.{},
+// Facets whose values (e.g. "category:alcohol/wine") name what a document
+// is. Text that names one finds its documents, and ranks the documents that
+// are what the query names first: "beer" is beer, not root beer.
+text_categories: []const []const u8 = &.{},
+// Facets whose values describe a document ("ingredient:meat/chicken",
+// "diet:vegan"). Text that names one finds its documents too.
+text_attributes: []const []const u8 = &.{},
+
 // Facets whose name matches one of these can be filtered on, but not
 // counted. Asking for their values is an error (IsolatedFacet). They
 // don't slow down counting other facets. A pattern is a name, or a prefix

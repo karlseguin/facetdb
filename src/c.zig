@@ -22,6 +22,12 @@ const Config = extern struct {
     sort_fields_len: u32,
     isolated: ?[*]const String, // NULL when isolated_len is 0
     isolated_len: u32,
+    text_fields: ?[*]const String,
+    text_fields_len: u32,
+    text_categories: ?[*]const String,
+    text_categories_len: u32,
+    text_attributes: ?[*]const String,
+    text_attributes_len: u32,
     id_mode: u8, // fdb.IdMode
     sync: u8, // Sqlite.Sync
 };
@@ -50,6 +56,7 @@ const QueryC = extern struct {
     clauses_len: u32,
     facets: [*]const FacetRequest,
     facets_len: u32,
+    text: String,
 };
 
 const Value = extern struct {
@@ -74,6 +81,8 @@ const Result = extern struct {
     keys_len: u32,
     panels: [*]const Panel,
     panels_len: u32,
+    partial: u8,
+    text_ignored: u8,
     handle: ?*Query.Result,
 };
 
@@ -134,14 +143,38 @@ fn open(config: *const Config) !*Database {
     } else if (config.isolated_len != 0) {
         return error.InvalidArgument;
     }
+    const text_fields = try strings(config.text_fields, config.text_fields_len);
+    defer allocator.free(text_fields);
+    const text_categories = try strings(config.text_categories, config.text_categories_len);
+    defer allocator.free(text_categories);
+    const text_attributes = try strings(config.text_attributes, config.text_attributes_len);
+    defer allocator.free(text_attributes);
     return Database.init(threaded.io(), allocator, .{
         .db_path = std.mem.span(config.db_path),
         .hierarchy_sep = config.hierarchy_sep,
         .sort_fields = sort_fields,
         .isolated = isolated,
+        .text_fields = text_fields,
+        .text_categories = text_categories,
+        .text_attributes = text_attributes,
         .id_mode = std.enums.fromInt(fdb.IdMode, config.id_mode) orelse return error.InvalidIdMode,
         .sync = std.enums.fromInt(fdb.Sync, config.sync) orelse return error.InvalidSync,
     });
+}
+
+// The slices of a C array of strings (which is NULL when len is 0). The caller
+// frees the result.
+fn strings(ptr: ?[*]const String, len: u32) ![]const []const u8 {
+    const out = try allocator.alloc([]const u8, len);
+    if (len == 0) return out;
+    const list = ptr orelse {
+        allocator.free(out);
+        return error.InvalidArgument;
+    };
+    for (out, list[0..len]) |*o, s| {
+        o.* = slice(s);
+    }
+    return out;
 }
 
 export fn facetdb_close(db: *Database) void {
@@ -304,6 +337,7 @@ fn query(db: *Database, qc: *const QueryC) !Result {
         .sort = if (qc.sort_field.len == 0) null else .{ .field = slice(qc.sort_field), .desc = qc.sort_desc != 0 },
         .clauses = clauses,
         .facets = facets,
+        .text = slice(qc.text),
     });
     errdefer handle.deinit();
 
@@ -341,6 +375,8 @@ fn query(db: *Database, qc: *const QueryC) !Result {
         .keys_len = @intCast(keys.len),
         .panels = panels.ptr,
         .panels_len = @intCast(panels.len),
+        .partial = @intFromBool(handle.partial),
+        .text_ignored = @intFromBool(handle.text_ignored),
         .handle = handle,
     };
 }

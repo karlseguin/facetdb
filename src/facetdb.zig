@@ -9,6 +9,7 @@ pub const Sync = @import("Sqlite.zig").Sync;
 pub const Database = @import("Database.zig");
 pub const Snapshot = @import("Snapshot.zig");
 pub const Transition = @import("Transition.zig");
+pub const text = @import("text.zig");
 
 pub const String = extern struct {
     len: u32,
@@ -39,5 +40,6 @@ pub const Facets = extern struct {
 test {
     _ = @import("testing.zig");
     _ = @import("Set.zig");
+    _ = @import("text.zig");
     _ = @import("tests.zig");
 }

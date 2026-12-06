@@ -12,6 +12,7 @@
 const std = @import("std");
 
 const paged = @import("paged.zig");
+const text = @import("text.zig");
 const tuning = @import("tuning.zig");
 const Snapshot = @import("Snapshot.zig");
 const Sorted = @import("Sorted.zig");
@@ -62,6 +63,9 @@ doc_taken: usize = 0,
 // doc ids that become free once this is committed
 doc_freed: std.ArrayList(u32) = .empty,
 
+// documents whose analyzed text changed (Config.text_fields)
+text_changes: std.ArrayList(KeyChange) = .empty,
+
 // What outlives a single transition.
 pub const State = struct {
     pool: Snapshot.Pool,
@@ -89,6 +93,8 @@ pub const Doc = struct {
     keys: []const []const u8,
     // One per sort field, Sorted.missing when it doesn't have one.
     values: []const f64,
+    // Its analyzed text (see text.zig), empty if it has none.
+    text: []const u8 = "",
 };
 
 const Delta = struct {
@@ -98,6 +104,7 @@ const Delta = struct {
     id: u32 = none,
 };
 
+// A document's key or text.
 const KeyChange = struct {
     id: u32,
     // null removes it
@@ -154,11 +161,12 @@ pub fn deinit(self: *Transition) void {
     self.freed.deinit(allocator);
     self.key_changes.deinit(allocator);
     self.doc_freed.deinit(allocator);
+    self.text_changes.deinit(allocator);
     self.arena.deinit();
 }
 
 pub fn isEmpty(self: *const Transition) bool {
-    if (self.deltas.count() != 0 or self.all_adds.items.len != 0 or self.all_removes.items.len != 0 or self.key_changes.items.len != 0) {
+    if (self.deltas.count() != 0 or self.all_adds.items.len != 0 or self.all_removes.items.len != 0 or self.key_changes.items.len != 0 or self.text_changes.items.len != 0) {
         return false;
     }
     for (self.sorts) |list| {
@@ -232,6 +240,13 @@ pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
         try self.all_adds.append(allocator, id);
     } else if (was != null and now == null) {
         try self.all_removes.append(allocator, id);
+    }
+
+    const old_text: []const u8 = if (was) |d| d.text else "";
+    const new_text: []const u8 = if (now) |d| d.text else "";
+    if (std.mem.eql(u8, old_text, new_text) == false) {
+        const owned = if (new_text.len == 0) null else try self.arena.allocator().dupe(u8, new_text);
+        try self.text_changes.append(allocator, .{ .id = id, .key = owned });
     }
 
     for (self.sorts, 0..) |*list, field| {
@@ -396,6 +411,7 @@ pub fn finish(self: *Transition) !void {
 
     const new_slots = try slots.finish(tx);
     const new_keys = try self.buildKeys();
+    const new_texts = try self.buildTexts();
 
     // so that commit can't fail
     try self.state.free.ensureUnusedCapacity(allocator, self.freed.items.len);
@@ -413,8 +429,31 @@ pub fn finish(self: *Transition) !void {
         .sorts = sorts,
         .keys = new_keys,
         .doc_len = self.doc_len,
+        .texts = new_texts,
+        .labels = old.labels,
     };
     self.next = header;
+
+    // The labels are words of the values of some facets: they only change
+    // when one of those facets gains or loses a value.
+    var relabel = false;
+    for (structural.items) |s| {
+        const name_end = std.mem.indexOfScalar(u8, s.key, 0) orelse s.key.len;
+        if (self.schema.isLabelFacet(s.key[0..name_end])) {
+            relabel = true;
+            break;
+        }
+    }
+    if (relabel) {
+        const labels = try text.buildLabels(allocator, header, self.schema);
+        if (labels) |l| {
+            try tx.created(l);
+        }
+        if (old.labels) |l| {
+            try tx.dropped(l);
+        }
+        header.labels = labels;
+    }
 }
 
 // The next generation. It isn't referenced by anything yet (ref is 0), the
@@ -464,6 +503,32 @@ fn buildKeys(self: *Transition) !Snapshot.Keys {
         }
     }
     return keys.finish(tx);
+}
+
+fn buildTexts(self: *Transition) !Snapshot.Texts {
+    const old = self.old.texts;
+    if (self.text_changes.items.len == 0) {
+        return old;
+    }
+    const allocator = self.allocator;
+    const tx = &self.tx;
+
+    var texts: Snapshot.Texts.Editor = try .init(allocator, old);
+    defer texts.deinit(allocator);
+
+    for (self.text_changes.items) |tc| {
+        const ptr = try texts.ptr(tx, tc.id);
+        if (ptr.*) |existing| {
+            try tx.dropped(existing);
+            ptr.* = null;
+        }
+        if (tc.key) |bytes| {
+            const doc_text = try Snapshot.DocKey.create(allocator, bytes);
+            try tx.created(doc_text);
+            ptr.* = doc_text;
+        }
+    }
+    return texts.finish(tx);
 }
 
 // Ids freed by this transition aren't reused by it: the old slot can still

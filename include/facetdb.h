@@ -71,6 +71,27 @@ typedef struct {
 	// ending with '*' ("fav:*"). Anything else is InvalidIsolatedPattern.
 	const facetdb_string *isolated;
 	uint32_t isolated_len;
+	// Full text search (facetdb_query.text). Facets with these names are text
+	// to search, not sets. Like a sort field, a document has one value per
+	// field (adding one replaces it). The first is the title: what the
+	// document is called. hierarchy_sep must be 0 or an ASCII byte from 0x03
+	// to 0x7F that isn't a letter or a digit (InvalidHierarchySep). At most
+	// 127 fields (TooManyTextFields). A text field can't be empty, repeated, a
+	// sort field or one of text_categories and text_attributes. Those can't be
+	// empty, repeated, in both lists, sort fields, or given without text fields
+	// (InvalidTextFields). With text fields, the empty facet name is reserved
+	// for the text index (InvalidFacetName).
+	const facetdb_string *text_fields;
+	uint32_t text_fields_len;
+	// Facets whose values (e.g. "category:alcohol/wine") name what a document
+	// is. Text that names one finds its documents, and ranks those that are
+	// what the query names first: "beer" is beer, not root beer.
+	const facetdb_string *text_categories;
+	uint32_t text_categories_len;
+	// Facets whose values describe a document ("ingredient:chicken",
+	// "diet:vegan"). Text that names one finds its documents too.
+	const facetdb_string *text_attributes;
+	uint32_t text_attributes_len;
 	uint8_t id_mode; // FACETDB_ID_*
 	uint8_t sync;    // FACETDB_SYNC_*
 } facetdb_config;
@@ -109,6 +130,14 @@ typedef struct {
 	uint32_t clauses_len;
 	const facetdb_facet_request *facets;
 	uint32_t facets_len;
+	// Full text search, len 0 for none. Only documents that match every word
+	// (or, when the clauses leave none of those, any word:
+	// facetdb_result.partial), as if it were another clause. Ranked:
+	// documents matching every word first, then those that are what the query
+	// names, then the best matches (or, with a sort_field, in its order). Text
+	// without words to search for ("the") is ignored. Without
+	// config.text_fields, it's an error (NoTextFields).
+	facetdb_string text;
 } facetdb_query;
 
 typedef struct {
@@ -133,6 +162,11 @@ typedef struct {
 	uint32_t keys_len;
 	const facetdb_panel *panels; // one per facetdb_query.facets, in the same order
 	uint32_t panels_len;
+	// No document matched every word of facetdb_query.text, these match some
+	uint8_t partial;
+	// facetdb_query.text had no words to search for ("the", "a"): it was
+	// ignored, as if there was no text
+	uint8_t text_ignored;
 	void *handle; // private
 } facetdb_result;
 
@@ -155,13 +189,14 @@ int facetdb_open(const facetdb_config *config, facetdb_database **out);
 void facetdb_close(facetdb_database *db);
 
 // Queues the document, replacing what it had. Not visible until facetdb_update.
-// A document without facets is deleted.
+// A document without facets is deleted. With text fields, a facet's name can't
+// be empty (InvalidFacetName).
 int facetdb_insert(facetdb_database *db, uint32_t id, const facetdb_facet *facets, uint32_t len);
 // Queues changes to the document's facets. It isn't visible until update.
 // Removes are applied first and an empty value removes every value of that
-// facet. Sorted fields are always unique, so adding one replaces the old one
-// (if there is any). If the document doesn't exist, it's created. If it has no
-// more facets, it's deleted.
+// facet. Sort fields and text fields have one value, so adding one replaces the
+// old one (if there is any). If the document doesn't exist, it's created. If it
+// has no more facets, it's deleted.
 int facetdb_patch(facetdb_database *db, uint32_t id,
 	const facetdb_facet *add, uint32_t add_len,
 	const facetdb_facet *remove, uint32_t remove_len);
