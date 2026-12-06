@@ -25,9 +25,10 @@ clauses: []const Clause = &.{},
 // is ignored. Without Config.text_fields, it's an error (NoTextFields).
 text: []const u8 = "",
 
-// Force how to sorts/counts. Used for testing
+// Force how to sorts/counts/searches text. Used for testing
 sorting: Sorting = .auto,
 counting: Counting = .auto,
+judging: fts.Judging = .auto,
 
 // Values within a clause are OR'd
 pub const Clause = struct {
@@ -150,7 +151,9 @@ pub fn run(q: Query, allocator: Allocator, snapshot: *Snapshot, schema: *const S
             // ignoring it would look like everything matched
             return error.NoTextFields;
         }
-        if (try fts.search(allocator, exec.scratch, snapshot, schema, q.text, .{ .rank = q.limit != 0 })) |found| {
+        exec.text_within = try exec.textWithin();
+        const options: fts.Options = .{ .rank = q.limit != 0, .within = exec.text_within, .judging = q.judging };
+        if (try fts.search(allocator, exec.scratch, snapshot, schema, q.text, options)) |found| {
             exec.text_all = found;
             exec.text_all_set = try exec.own(found.matches);
         } else {
@@ -191,6 +194,9 @@ const Exec = struct {
     // with any word) ...
     text_all: ?fts.Result = null,
     text_all_set: ?*const Set = null,
+    // The documents every count is of, if the clauses leave out some (see
+    // textWithin): the text search only looks at these.
+    text_within: ?*const Set = null,
     // ... and with any word, for when the clauses leave none of the former
     // (see intersect). Searched for when needed.
     text_any: ?fts.Result = null,
@@ -265,10 +271,45 @@ const Exec = struct {
         return .{ .set = try self.intersectClauses(without, any), .any = true };
     }
 
+    // The clauses that every count has: those of facets without a
+    // disjunctive panel, which is counted without its own (see baseWithout).
+    // No document outside of them is in the results or in a count, so the
+    // text search can leave them out, which is exact: whether a document is a
+    // hit doesn't depend on the others. null when there are none.
+    fn textWithin(self: *Exec) !?*const Set {
+        const sets = try self.scratch.alloc(*const Set, self.clause_sets.len);
+        var len: usize = 0;
+        clauses: for (self.q.clauses, self.clause_sets) |clause, set| {
+            for (self.q.facets) |facet| {
+                if (facet.disjunctive and std.mem.eql(u8, facet.name, clause.name)) {
+                    continue :clauses;
+                }
+            }
+            sets[len] = set;
+            len += 1;
+        }
+        if (len == 0) {
+            return null;
+        }
+        std.mem.sortUnstable(*const Set, sets[0..len], {}, struct {
+            fn lessThan(_: void, a: *const Set, b: *const Set) bool {
+                return a.count < b.count;
+            }
+        }.lessThan);
+        var result = sets[0];
+        for (sets[1..len]) |set| {
+            if (result.count == 0) {
+                break;
+            }
+            result = try self.own(try Set.intersect(self.gpa, result, set));
+        }
+        return result;
+    }
+
     fn textAny(self: *Exec) !?*const Set {
         if (self.text_any_searched == false) {
             self.text_any_searched = true;
-            const options: fts.Options = .{ .rank = self.q.limit != 0, .any = true };
+            const options: fts.Options = .{ .rank = self.q.limit != 0, .any = true, .within = self.text_within, .judging = self.q.judging };
             if (try fts.search(self.gpa, self.scratch, self.snapshot, self.schema, self.q.text, options)) |found| {
                 self.text_any = found;
                 self.text_any_set = try self.own(found.matches);

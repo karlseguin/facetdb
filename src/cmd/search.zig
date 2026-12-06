@@ -4,7 +4,8 @@
 //   zig build search -Doptimize=ReleaseFast -- off-text-db "chicken soup" "alcohol" ...
 //
 // With no queries, they're read from stdin, one per line. A result's title is
-// shown as its analyzed words: "!" marks a negated one.
+// shown as its analyzed words: "!" marks a negated one. Clauses follow the
+// text, each after a "|": "chocolate | category:sweets/gum".
 const std = @import("std");
 const fdb = @import("facetdb");
 const off = @import("off.zig");
@@ -42,9 +43,23 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn search(gpa: std.mem.Allocator, db: *fdb.Database, text: []const u8) !void {
+fn search(gpa: std.mem.Allocator, db: *fdb.Database, line: []const u8) !void {
+    var clauses: std.ArrayList(fdb.Query.Clause) = .empty;
+    defer clauses.deinit(gpa);
+    var values: [16][1][]const u8 = undefined;
+    var parts = std.mem.splitScalar(u8, line, '|');
+    const text = std.mem.trim(u8, parts.first(), " ");
+    while (parts.next()) |part| {
+        const clause = std.mem.trim(u8, part, " ");
+        const colon = std.mem.indexOfScalar(u8, clause, ':') orelse return error.InvalidClause;
+        if (clauses.items.len == values.len) return error.TooManyClauses;
+        values[clauses.items.len] = .{clause[colon + 1 ..]};
+        try clauses.append(gpa, .{ .name = clause[0..colon], .values = &values[clauses.items.len] });
+    }
+
     const q: fdb.Query = .{
         .text = text,
+        .clauses = clauses.items,
         .limit = 15,
         .facets = &.{.{ .name = "category", .order = .count, .limit = 5 }},
     };
@@ -68,7 +83,7 @@ fn search(gpa: std.mem.Allocator, db: *fdb.Database, text: []const u8) !void {
         r.deinit();
     }
 
-    std.debug.print("\n== {s}: {d} matches{s} ({d:.2}ms, {d:.2}ms counts only). Categories:", .{ text, result.total, if (result.partial) " (partial)" else "", ms(page_ns / runs), ms(counts_ns / runs) });
+    std.debug.print("\n== {s}: {d} matches{s} ({d:.2}ms, {d:.2}ms counts only). Categories:", .{ line, result.total, if (result.partial) " (partial)" else "", ms(page_ns / runs), ms(counts_ns / runs) });
     for (result.facets[0].values) |v| std.debug.print(" {s}={d}", .{ v.value, v.count });
     std.debug.print("\n", .{});
 

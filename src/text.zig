@@ -752,7 +752,25 @@ pub const Options = struct {
     // Documents with any of the words, even when some have all of them: the
     // query's clauses can leave none of those.
     any: bool = false,
+    // Only these documents can be hits: what the query's clauses leave of
+    // every count (see Query's textWithin). It changes which documents are
+    // looked at, not how one is judged: a hit is the same with or without
+    // it, but "every word" and partial are about these documents.
+    within: ?*const Set = null,
+    judging: Judging = .auto,
 };
+
+// Which documents are judged when there's Options.within
+pub const Judging = enum {
+    auto,
+    candidates, // the words' candidates in within
+    within, // every document in within
+};
+
+// Judging a document costs about this many times more than adding one to a
+// set: when Options.within is that much smaller than the words' candidates,
+// its documents are judged rather than the candidates built.
+const evaluate_cost = 16;
 
 // Words that are this rare are checked for typos.
 const rare = 50;
@@ -764,6 +782,9 @@ const QueryWord = struct {
     neg: bool,
     // likely spellings of a rare word ("chiken" => "chicken")
     alts: std.ArrayList([]const u8) = .empty,
+    // the documents with the word (or one of alts) in their text, and some
+    // that don't (trigrams are a superset)
+    texts: std.ArrayList(*const Set) = .empty,
     // labels with the word's sense, and with the opposite one ("alcohol" vs
     // "alcohol-free")
     labels: std.ArrayList(Labels.Entry) = .empty,
@@ -771,7 +792,26 @@ const QueryWord = struct {
     // Does a category have this name? Then it, not the text, decides
     // whether a document is one.
     category_word: bool = false,
-    cand: *const Set = undefined,
+    // The labels' sets merged by kind, so that judging a document is a lookup
+    // per kind rather than per label: a common word names dozens of values.
+    // Only when the candidates are built (see merge), which costs about as
+    // much.
+    merged: bool = false,
+    category: ?*const Set = null,
+    attribute: ?*const Set = null,
+    contra_set: ?*const Set = null,
+
+    // What building its candidates costs, roughly: the sum of its sets.
+    fn estimate(self: *const QueryWord, snapshot: *const Snapshot) u64 {
+        var n: u64 = 0;
+        for (self.texts.items) |set| {
+            n += set.count;
+        }
+        for (self.labels.items) |label| {
+            n += snapshot.set(label.slot).count;
+        }
+        return n;
+    }
 };
 
 // null when text has no words to search for. hits is allocated with scratch.
@@ -855,23 +895,45 @@ const Searcher = struct {
             }
         }
 
+        // When few documents can be hits, they're judged as they are: that's
+        // cheaper than building the candidates to narrow them down.
+        const within = self.options.within;
+        var direct = self.everything;
+        if (within) |set| switch (self.options.judging) {
+            .candidates => {},
+            .within => direct = true,
+            .auto => {
+                var estimate: u64 = 0;
+                for (self.words) |*w| {
+                    estimate += w.estimate(self.snapshot);
+                }
+                if (@as(u64, set.count) * self.words.len * evaluate_cost <= estimate) {
+                    direct = true;
+                }
+            },
+        };
+
         // every word
         const sets = try scratch.alloc(*const Set, self.words.len);
-        for (sets, self.words) |*s, w| s.* = w.cand;
-        std.mem.sortUnstable(*const Set, sets, {}, struct {
-            fn lessThan(_: void, a: *const Set, b: *const Set) bool {
-                return a.count < b.count;
+        var all: *const Set = undefined;
+        if (direct) {
+            all = within orelse self.snapshot.all;
+        } else {
+            for (sets, self.words) |*s, *w| {
+                s.* = try self.merge(w);
             }
-        }.lessThan);
-        var all = sets[0];
-        for (sets[1..]) |set| {
-            if (all.count == 0) {
-                break;
+            std.mem.sortUnstable(*const Set, sets, {}, struct {
+                fn lessThan(_: void, a: *const Set, b: *const Set) bool {
+                    return a.count < b.count;
+                }
+            }.lessThan);
+            all = within orelse sets[0];
+            for (sets[(if (within == null) 1 else 0)..]) |set| {
+                if (all.count == 0) {
+                    break;
+                }
+                all = try self.own(try Set.intersect(self.gpa, all, set));
             }
-            all = try self.own(try Set.intersect(self.gpa, all, set));
-        }
-        if (self.everything) {
-            all = self.snapshot.all;
         }
 
         var hits: std.ArrayList(Hit) = .empty;
@@ -882,7 +944,13 @@ const Searcher = struct {
         // or, when none matches every word, any of them
         var partial = false;
         if (hits.items.len == 0 and self.words.len > 1) {
-            const any = if (self.everything) self.snapshot.all else try self.own(try Set.unionAll(self.gpa, sets));
+            var any = all;
+            if (direct == false) {
+                any = try self.own(try Set.unionAll(self.gpa, sets));
+                if (within) |set| {
+                    any = try self.own(try Set.intersect(self.gpa, any, set));
+                }
+            }
             try self.evaluateAll(any, 1, &hits);
             partial = true;
         }
@@ -913,35 +981,73 @@ const Searcher = struct {
     }
 
     fn candidates(self: *Searcher, word: *QueryWord) !void {
-        const scratch = self.scratch;
-
         const text = try self.andTrigrams(.init(word.text[0..prefixLen(word.text.len)], word.neg));
 
-        var found: std.ArrayList(*const Set) = .empty;
-        try found.append(scratch, text);
+        try word.texts.append(self.scratch, text);
 
         // facet values named like the word
-        try self.addLabels(word, &found);
+        try self.addLabels(word);
 
         // A typo? A rare word one edit from a far more common one. Data has
         // its own typos, so "it finds nothing" isn't the test. A word nothing
         // has can only get better. A word that names a facet value isn't a
         // typo, however rare it is in text: "soil" (from "Soil Association").
         if (word.labels.items.len == 0 and word.text.len >= 4 and text.count < rare) {
-            try self.spellings(word, if (text.count == 0) 1 else text.count * more_common, &found);
+            try self.spellings(word, if (text.count == 0) 1 else text.count * more_common);
             if (word.alts.items.len != 0) {
                 // the facet values named like the other spellings: "chiken"
                 // finds the ingredient chicken
-                try self.addLabels(word, &found);
+                try self.addLabels(word);
             }
         }
+    }
 
-        word.cand = if (found.items.len == 1) text else try self.own(try Set.unionAll(self.gpa, found.items));
+    // The word's candidates: the documents with it in their text or in one
+    // of its labels. Merges its labels for evaluate too.
+    fn merge(self: *Searcher, word: *QueryWord) !*const Set {
+        const scratch = self.scratch;
+        var category: std.ArrayList(*const Set) = .empty;
+        var attribute: std.ArrayList(*const Set) = .empty;
+        var contra: std.ArrayList(*const Set) = .empty;
+        for (word.labels.items) |label| {
+            const list = switch (label.kind) {
+                .category => &category,
+                .attribute => &attribute,
+            };
+            try list.append(scratch, self.snapshot.set(label.slot));
+        }
+        for (word.contra.items) |label| {
+            try contra.append(scratch, self.snapshot.set(label.slot));
+        }
+        word.category = try self.unionOf(category.items);
+        word.attribute = try self.unionOf(attribute.items);
+        word.contra_set = try self.unionOf(contra.items);
+        word.merged = true;
+
+        var found: std.ArrayList(*const Set) = .empty;
+        try found.appendSlice(scratch, word.texts.items);
+        if (word.category) |set| {
+            try found.append(scratch, set);
+        }
+        if (word.attribute) |set| {
+            try found.append(scratch, set);
+        }
+        // texts has the word's own trigrams' set, at least
+        return (try self.unionOf(found.items)).?;
+    }
+
+    // null for no sets, the set itself for one
+    fn unionOf(self: *Searcher, sets: []const *const Set) !?*const Set {
+        return switch (sets.len) {
+            0 => null,
+            1 => sets[0],
+            else => try self.own(try Set.unionAll(self.gpa, sets)),
+        };
     }
 
     // The labels the word names (with its alternative spellings), with the
     // same sense and the opposite one.
-    fn addLabels(self: *Searcher, word: *QueryWord, found: *std.ArrayList(*const Set)) !void {
+    fn addLabels(self: *Searcher, word: *QueryWord) !void {
         const labels = self.snapshot.labels orelse return;
         word.labels.clearRetainingCapacity();
         word.contra.clearRetainingCapacity();
@@ -951,7 +1057,6 @@ const Searcher = struct {
             }
             if (entry.neg == word.neg) {
                 try word.labels.append(self.scratch, entry);
-                try found.append(self.scratch, self.snapshot.set(entry.slot));
                 if (entry.kind == .category) {
                     word.category_word = true;
                 }
@@ -991,13 +1096,13 @@ const Searcher = struct {
 
     // Every word one edit (deletion, transposition, substitution, insertion
     // of a-z) from word that at least `need` documents have.
-    fn spellings(self: *Searcher, word: *QueryWord, need: u32, found: *std.ArrayList(*const Set)) !void {
+    fn spellings(self: *Searcher, word: *QueryWord, need: u32) !void {
         const w = word.text;
         if (w.len >= max_word_len) return;
         var buf: [max_word_len + 1]u8 = undefined;
 
         const Variant = struct {
-            fn check(s: *Searcher, qw: *QueryWord, v: []const u8, n: u32, f: *std.ArrayList(*const Set)) !void {
+            fn check(s: *Searcher, qw: *QueryWord, v: []const u8, n: u32) !void {
                 if (v.len < 4 or std.mem.eql(u8, v, qw.text)) return;
                 for (qw.alts.items) |alt| {
                     if (std.mem.eql(u8, alt, v)) return;
@@ -1013,7 +1118,7 @@ const Searcher = struct {
                 if (set.count < n) return;
                 try qw.alts.append(s.scratch, try s.scratch.dupe(u8, v));
                 // what grade accepts for it: "chick" for "chicken" too
-                try f.append(s.scratch, try s.andTrigrams(.init(v[0..prefixLen(v.len)], qw.neg)));
+                try qw.texts.append(s.scratch, try s.andTrigrams(.init(v[0..prefixLen(v.len)], qw.neg)));
             }
         };
 
@@ -1021,13 +1126,13 @@ const Searcher = struct {
         for (0..w.len) |i| {
             @memcpy(buf[0..i], w[0..i]);
             @memcpy(buf[i .. w.len - 1], w[i + 1 ..]);
-            try Variant.check(self, word, buf[0 .. w.len - 1], need, found);
+            try Variant.check(self, word, buf[0 .. w.len - 1], need);
         }
         // transpositions
         for (0..w.len - 1) |i| {
             @memcpy(buf[0..w.len], w);
             std.mem.swap(u8, &buf[i], &buf[i + 1]);
-            try Variant.check(self, word, buf[0..w.len], need, found);
+            try Variant.check(self, word, buf[0..w.len], need);
         }
         var c: u8 = 'a';
         while (c <= 'z') : (c += 1) {
@@ -1036,14 +1141,14 @@ const Searcher = struct {
                 if (w[i] == c) continue;
                 @memcpy(buf[0..w.len], w);
                 buf[i] = c;
-                try Variant.check(self, word, buf[0..w.len], need, found);
+                try Variant.check(self, word, buf[0..w.len], need);
             }
             // insertions
             for (0..w.len + 1) |i| {
                 @memcpy(buf[0..i], w[0..i]);
                 buf[i] = c;
                 @memcpy(buf[i + 1 .. w.len + 1], w[i..]);
-                try Variant.check(self, word, buf[0 .. w.len + 1], need, found);
+                try Variant.check(self, word, buf[0 .. w.len + 1], need);
             }
         }
     }
@@ -1087,15 +1192,36 @@ const Searcher = struct {
 
             var category = false;
             var attribute = false;
-            for (w.labels.items) |label| {
-                if (self.snapshot.set(label.slot).contains(doc) == false) continue;
-                switch (label.kind) {
-                    .category => category = true,
-                    .attribute => attribute = true,
+            if (w.merged) {
+                if (w.category) |set| {
+                    category = set.contains(doc);
                 }
-            }
-            for (w.contra.items) |label| {
-                if (self.snapshot.set(label.slot).contains(doc)) contra = true;
+                if (w.attribute) |set| {
+                    attribute = set.contains(doc);
+                }
+                if (contra == false) {
+                    if (w.contra_set) |set| {
+                        contra = set.contains(doc);
+                    }
+                }
+            } else {
+                for (w.labels.items) |label| {
+                    if (self.snapshot.set(label.slot).contains(doc) == false) {
+                        continue;
+                    }
+                    switch (label.kind) {
+                        .category => category = true,
+                        .attribute => attribute = true,
+                    }
+                }
+                if (contra == false) {
+                    for (w.contra.items) |label| {
+                        if (self.snapshot.set(label.slot).contains(doc)) {
+                            contra = true;
+                            break;
+                        }
+                    }
+                }
             }
 
             const text_score = @max(@as(f32, @floatFromInt(title)), @as(f32, @floatFromInt(other)) / 2);
@@ -1197,6 +1323,10 @@ fn prefixLen(len: usize) usize {
 
 // How well a query word matches a document's word. 0: not at all.
 fn grade(q: []const u8, t: []const u8) u8 {
+    // Every match below shares a first letter: most words end here.
+    if (q.len != 0 and t.len != 0 and q[0] != t[0]) {
+        return 0;
+    }
     if (std.mem.eql(u8, q, t)) {
         return 4;
     }

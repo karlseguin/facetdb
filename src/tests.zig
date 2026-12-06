@@ -2536,6 +2536,47 @@ fn verifyText(t: *TextDb, model: []const TextModelDoc) !void {
             }
         }
 
+        // A clause without a panel narrows what the text search looks at
+        // (Options.within). That's the text's hits in the clause, every word
+        // first, either way it's judged.
+        var every_any = (try fts.searchEverything(testing.allocator, scratch.allocator(), result.snapshot, &t.db.schema, q, .{ .any = true })).?;
+        defer every_any.matches.destroy(testing.allocator);
+        for ([_][]const u8{ "alcohol", "beverages", "pantry", "frozen", "sweets/gum" }) |clause| {
+            const clauses: []const Query.Clause = &.{.{ .name = "category", .values = &.{clause} }};
+            var in_clause = try t.db.query(testing.allocator, .{ .clauses = clauses, .limit = 1000 });
+            defer in_clause.deinit();
+
+            var all: std.ArrayList(u32) = .empty;
+            var any: std.ArrayList(u32) = .empty;
+            for (every_any.hits) |hit| {
+                if (std.mem.indexOfScalar(u32, in_clause.docs, hit.doc) == null) {
+                    continue;
+                }
+                try any.append(arena, hit.doc);
+                if (hit.covered == every_any.words) {
+                    try all.append(arena, hit.doc);
+                }
+            }
+            const partial = all.items.len == 0 and any.items.len != 0 and every_any.words > 1;
+            const want = if (partial) any.items else all.items;
+
+            var ranked: ?[]const u32 = null;
+            for ([_]fts.Judging{ .candidates, .within, .auto }) |judging| {
+                errdefer std.debug.print("{s} in {s}, judging {s}\n", .{ q, clause, @tagName(judging) });
+                var within = try t.db.query(testing.allocator, .{ .text = q, .clauses = clauses, .limit = 1000, .judging = judging });
+                defer within.deinit();
+                try testing.expectEqual(partial, within.partial);
+                const sorted = try arena.dupe(u32, within.docs);
+                std.mem.sortUnstable(u32, sorted, {}, std.sort.asc(u32));
+                try testing.expectEqualSlices(u32, want, sorted);
+                if (ranked) |r| {
+                    try testing.expectEqualSlices(u32, r, within.docs);
+                } else {
+                    ranked = try arena.dupe(u32, within.docs);
+                }
+            }
+        }
+
         // in tiers
         for (result.docs[0..result.docs.len -| 1], result.docs[@min(1, result.docs.len)..]) |a, b| {
             const ha = findHit(found.hits, a);
