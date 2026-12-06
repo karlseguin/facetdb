@@ -4,8 +4,8 @@
 //
 //   <id>\t<facet>:<value>\t<facet>:<value>...\n
 //
-//   node scripts/off/export.mjs ~/code/karl/openfoodfacts-products.jsonl | zig build import -Doptimize=ReleaseFast -- off-db
-//   node scripts/off/export.mjs ~/code/karl/openfoodfacts-products.jsonl --text | zig build import -Doptimize=ReleaseFast -- off-text-db --text
+//   node scripts/off/export.mjs ~/code/karl/openfoodfacts-products.jsonl | zig build import -Doptimize=fast -- test-db
+//   node scripts/off/export.mjs ~/code/karl/openfoodfacts-products.jsonl --text | zig build import -Doptimize=fast -- test-db --text
 //
 // Options:
 //   --limit <n>   stop after n products

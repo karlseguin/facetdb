@@ -37,6 +37,9 @@ old: *const Snapshot,
 
 // set name => the documents to add and remove
 deltas: std.StringArrayHashMapUnmanaged(Delta) = .empty,
+// 4 byte names (text trigrams, see text.zig) => their index in deltas. They're
+// most of the lookups, and a u32 is much cheaper to hash and compare.
+short: std.HashMapUnmanaged(u32, u32, ShortContext, std.hash_map.default_max_load_percentage) = .empty,
 // documents whose sets changed, and what they're now in (slices of refs)
 docs: std.ArrayList(DocChange) = .empty,
 refs: std.ArrayList(u32) = .empty,
@@ -88,8 +91,10 @@ pub const State = struct {
 
 // A document as the indexes see it.
 pub const Doc = struct {
-    // The name of every set it's in: sorted, without duplicates, and with
-    // every ancestor of a hierarchical value included.
+    // The name of every set it's in, with every ancestor of a hierarchical
+    // value included. When a change has both a was and a now, they're diffed,
+    // so both must be sorted and without duplicates. A document that's only
+    // added or removed can have them in any order, duplicates included.
     keys: []const []const u8,
     // One per sort field, Sorted.missing when it doesn't have one.
     values: []const f64,
@@ -102,6 +107,11 @@ const Delta = struct {
     removes: std.ArrayList(u32) = .empty,
     // The set's slot in the next generation, known once finish has built it
     id: u32 = none,
+    // The set's slot in the current generation, none if it doesn't exist.
+    // Looked up once per set rather than once per document.
+    old: u32 = none,
+    // isolated sets aren't in the forward index
+    isolated: bool = false,
 };
 
 // A document's key or text.
@@ -150,6 +160,7 @@ pub fn deinit(self: *Transition) void {
         d.removes.deinit(allocator);
     }
     self.deltas.deinit(allocator);
+    self.short.deinit(allocator);
     self.docs.deinit(allocator);
     self.refs.deinit(allocator);
     self.all_adds.deinit(allocator);
@@ -182,9 +193,93 @@ pub fn isEmpty(self: *const Transition) bool {
 // changed once per transition.
 pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
     const allocator = self.allocator;
-    const old_keys: []const []const u8 = if (was) |d| d.keys else &.{};
-    const new_keys: []const []const u8 = if (now) |d| d.keys else &.{};
+    if (was != null and now != null) {
+        try self.diff(id, was.?.keys, now.?.keys);
+    } else if (now) |d| {
+        try self.addAll(id, d.keys);
+    } else if (was) |d| {
+        try self.removeAll(id, d.keys);
+    }
 
+    if (was == null and now != null) {
+        try self.all_adds.append(allocator, id);
+    } else if (was != null and now == null) {
+        try self.all_removes.append(allocator, id);
+    }
+
+    const old_text: []const u8 = if (was) |d| d.text else "";
+    const new_text: []const u8 = if (now) |d| d.text else "";
+    if (std.mem.eql(u8, old_text, new_text) == false) {
+        const owned = if (new_text.len == 0) null else try self.arena.allocator().dupe(u8, new_text);
+        try self.text_changes.append(allocator, .{ .id = id, .key = owned });
+    }
+
+    for (self.sorts, 0..) |*list, field| {
+        const old_value = if (was) |d| d.values[field] else Sorted.missing;
+        const new_value = if (now) |d| d.values[field] else Sorted.missing;
+        if (@as(u64, @bitCast(old_value)) != @as(u64, @bitCast(new_value))) {
+            try list.append(allocator, .{ .doc = id, .value = new_value });
+        }
+    }
+}
+
+// A new document: it's added to every set, in whatever order its keys are.
+// Every key is appended to its delta's adds as it comes, so a duplicate is
+// one whose adds already end with this document.
+fn addAll(self: *Transition, id: u32, keys: []const []const u8) !void {
+    if (keys.len == 0) {
+        return;
+    }
+    const allocator = self.allocator;
+    try self.refs.ensureUnusedCapacity(allocator, keys.len);
+    try self.docs.ensureUnusedCapacity(allocator, 1);
+    const start = self.refs.items.len;
+    for (keys) |key| {
+        const index = try self.delta(key);
+        const d = &self.deltas.values()[index];
+        if (endsWith(d.adds.items, id)) {
+            continue;
+        }
+        try d.adds.append(allocator, id);
+        // The forward index is only for counting, which isolated sets are
+        // never part of.
+        if (d.isolated == false) {
+            self.refs.appendAssumeCapacity(if (d.old == none) pending_ref | index else d.old);
+        }
+    }
+    self.docs.appendAssumeCapacity(.{
+        .id = id,
+        .start = @intCast(start),
+        .len = @intCast(self.refs.items.len - start),
+    });
+}
+
+// A removed document: like addAll, but it leaves every set, and its forward
+// entry is emptied.
+fn removeAll(self: *Transition, id: u32, keys: []const []const u8) !void {
+    if (keys.len == 0) {
+        return;
+    }
+    const allocator = self.allocator;
+    try self.docs.ensureUnusedCapacity(allocator, 1);
+    for (keys) |key| {
+        const index = try self.delta(key);
+        const d = &self.deltas.values()[index];
+        if (endsWith(d.removes.items, id) == false) {
+            try d.removes.append(allocator, id);
+        }
+    }
+    self.docs.appendAssumeCapacity(.{ .id = id, .start = @intCast(self.refs.items.len), .len = 0 });
+}
+
+fn endsWith(ids: []const u32, id: u32) bool {
+    return ids.len != 0 and ids[ids.len - 1] == id;
+}
+
+// A document that changes: its sorted keys are merged to find the sets it
+// joins and leaves.
+fn diff(self: *Transition, id: u32, old_keys: []const []const u8, new_keys: []const []const u8) !void {
+    const allocator = self.allocator;
     var changed = false;
     var i: usize = 0;
     var j: usize = 0;
@@ -202,12 +297,14 @@ pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
                 j += 1;
             },
             .lt => {
-                try (try self.delta(old_keys[i])).removes.append(allocator, id);
+                const index = try self.delta(old_keys[i]);
+                try self.deltas.values()[index].removes.append(allocator, id);
                 changed = true;
                 i += 1;
             },
             .gt => {
-                try (try self.delta(new_keys[j])).adds.append(allocator, id);
+                const index = try self.delta(new_keys[j]);
+                try self.deltas.values()[index].adds.append(allocator, id);
                 changed = true;
                 j += 1;
             },
@@ -234,27 +331,6 @@ pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
             .start = @intCast(start),
             .len = @intCast(self.refs.items.len - start),
         });
-    }
-
-    if (was == null and now != null) {
-        try self.all_adds.append(allocator, id);
-    } else if (was != null and now == null) {
-        try self.all_removes.append(allocator, id);
-    }
-
-    const old_text: []const u8 = if (was) |d| d.text else "";
-    const new_text: []const u8 = if (now) |d| d.text else "";
-    if (std.mem.eql(u8, old_text, new_text) == false) {
-        const owned = if (new_text.len == 0) null else try self.arena.allocator().dupe(u8, new_text);
-        try self.text_changes.append(allocator, .{ .id = id, .key = owned });
-    }
-
-    for (self.sorts, 0..) |*list, field| {
-        const old_value = if (was) |d| d.values[field] else Sorted.missing;
-        const new_value = if (now) |d| d.values[field] else Sorted.missing;
-        if (@as(u64, @bitCast(old_value)) != @as(u64, @bitCast(new_value))) {
-            try list.append(allocator, .{ .doc = id, .value = new_value });
-        }
     }
 }
 
@@ -287,14 +363,44 @@ pub fn setKey(self: *Transition, id: u32, key: ?[]const u8) !void {
     }
 }
 
-fn delta(self: *Transition, key: []const u8) !*Delta {
+// The index of key's delta, created if it doesn't exist.
+fn delta(self: *Transition, key: []const u8) !u32 {
+    if (key.len != 4) {
+        return self.deltaIndex(key);
+    }
+    const gop = try self.short.getOrPut(self.allocator, std.mem.readInt(u32, key[0..4], .little));
+    if (gop.found_existing == false) {
+        errdefer self.short.removeByPtr(gop.key_ptr);
+        gop.value_ptr.* = try self.deltaIndex(key);
+    }
+    return gop.value_ptr.*;
+}
+
+const ShortContext = struct {
+    pub fn hash(_: ShortContext, key: u32) u64 {
+        // The hash map uses the low bits for the bucket and the high ones for
+        // the fingerprint, and every bit of a key matters: a trigram's first
+        // byte is always 0.
+        const h: u64 = @as(u64, key) *% 0x9E3779B97F4A7C15;
+        return h ^ (h >> 32);
+    }
+
+    pub fn eql(_: ShortContext, a: u32, b: u32) bool {
+        return a == b;
+    }
+};
+
+fn deltaIndex(self: *Transition, key: []const u8) !u32 {
     const gop = try self.deltas.getOrPut(self.allocator, key);
     if (gop.found_existing == false) {
         errdefer self.deltas.swapRemoveAt(gop.index);
         gop.key_ptr.* = try self.arena.allocator().dupe(u8, key);
-        gop.value_ptr.* = .{};
+        gop.value_ptr.* = .{
+            .old = self.old.find(key) orelse none,
+            .isolated = self.schema.isIsolatedKey(key),
+        };
     }
-    return gop.value_ptr;
+    return @intCast(gop.index);
 }
 
 const Structural = struct {
@@ -340,8 +446,8 @@ pub fn finish(self: *Transition) !void {
         sortDocs(d.adds.items);
         sortDocs(d.removes.items);
 
-        const old_id = old.find(key);
-        d.id = old_id orelse none;
+        const old_id: ?u32 = if (d.old == none) null else d.old;
+        d.id = d.old;
         if (d.adds.items.len == 0 and d.removes.items.len == 0) {
             continue;
         }

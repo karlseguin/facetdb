@@ -693,6 +693,21 @@ const Harness = struct {
         return .{ .keys = keys, .values = &doc.values };
     }
 
+    // A document that's only added or removed can have its keys in any
+    // order, with duplicates (see Transition.Doc): reversed, then the first
+    // half again.
+    fn scramble(arena: Allocator, doc: ?Transition.Doc) !?Transition.Doc {
+        var d = doc orelse return null;
+        const n = d.keys.len;
+        const keys = try arena.alloc([]const u8, n + n / 2);
+        for (d.keys, 0..) |key, i| {
+            keys[n - 1 - i] = key;
+        }
+        @memcpy(keys[n..], d.keys[0 .. n / 2]);
+        d.keys = keys;
+        return d;
+    }
+
     const Outcome = enum { commit, abort };
 
     // Builds the next generation. The model only changes if it's committed.
@@ -705,8 +720,13 @@ const Harness = struct {
 
         const none: ModelDoc = .{};
         for (changes) |change| {
-            const was = try self.toDoc(arena.allocator(), &self.model.docs[change.slot]);
-            const now = try self.toDoc(arena.allocator(), if (change.now) |*doc| doc else &none);
+            var was = try self.toDoc(arena.allocator(), &self.model.docs[change.slot]);
+            var now = try self.toDoc(arena.allocator(), if (change.now) |*doc| doc else &none);
+            if (was == null) {
+                now = try scramble(arena.allocator(), now);
+            } else if (now == null) {
+                was = try scramble(arena.allocator(), was);
+            }
             try transition.change(docId(change.slot), was, now);
         }
         if (transition.isEmpty()) {
@@ -2176,13 +2196,13 @@ test "text: a stored empty facet name isn't a trigram" {
     var expanded: Storage.FacetKeys.Expanded = .{};
     defer expanded.deinit(testing.allocator);
     const keys: Storage.FacetKeys = .{ .buf = buf.items };
-    try keys.expand(testing.allocator, &expanded, &schema);
+    try keys.expand(testing.allocator, &expanded, &schema, .sorted);
     // the title's one trigram and the store
     try expectEqualStringLists(&.{ "\x00\x01ab", "store\x00us" }, expanded.keys.items);
 
     // without text fields, it's a facet like any other
     const plain: Snapshot.Schema = .{ .hierarchy_sep = sep };
-    try keys.expand(testing.allocator, &expanded, &plain);
+    try keys.expand(testing.allocator, &expanded, &plain, .sorted);
     try expectEqualStringLists(&.{ "\x00zzz", "store\x00us", "title\x00ab" }, expanded.keys.items);
 }
 

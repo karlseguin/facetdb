@@ -776,7 +776,11 @@ pub const FacetKeys = struct {
     //
     // Sort fields aren't keys, they're parsed into out.values. The last one
     // wins if a field is repeated.
-    pub fn expand(self: FacetKeys, allocator: Allocator, out: *Expanded, schema: *const Schema) !void {
+    //
+    // Only diffing two versions of a document needs its keys sorted and
+    // without duplicates (see Transition.Doc). Sorting is most of the cost of
+    // expanding, so documents that are only added or removed skip it.
+    pub fn expand(self: FacetKeys, allocator: Allocator, out: *Expanded, schema: *const Schema, order: Order) !void {
         const sep = schema.hierarchy_sep;
         out.keys.clearRetainingCapacity();
         out.scratch.clearRetainingCapacity();
@@ -854,7 +858,7 @@ pub const FacetKeys = struct {
         }
 
         const keys = out.keys.items;
-        if (keys.len == 0) {
+        if (keys.len == 0 or order == .any) {
             return;
         }
 
@@ -875,6 +879,13 @@ pub const FacetKeys = struct {
         }
         out.keys.shrinkRetainingCapacity(len);
     }
+
+    pub const Order = enum {
+        // sorted, without duplicates
+        sorted,
+        // as they come, possibly with duplicates
+        any,
+    };
 
     fn hasEmptySegment(value: []const u8, sep: u8) bool {
         if (value.len == 0) {

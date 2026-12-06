@@ -54,7 +54,7 @@ pub fn load(self: *Builder) !void {
             };
             const key = entry.key;
             const doc = try db.storage.parseDoc(key, entry.value);
-            try doc.facets.expand(allocator, &expanded, &db.schema);
+            try doc.facets.expand(allocator, &expanded, &db.schema, .any);
             try transition.change(doc.id, null, expanded.doc());
             if (mapped) {
                 try transition.setKey(doc.id, key);
@@ -107,7 +107,7 @@ pub fn update(self: *Builder) !void {
         switch (action) {
             .delete => |change| {
                 try pendings.deleteDocument(change.key);
-                try change.old_facets.expand(allocator, &old_keys, schema);
+                try change.old_facets.expand(allocator, &old_keys, schema, .any);
                 try transition.change(change.id, old_keys.doc(), null);
                 if (mapped) {
                     try transition.setKey(change.id, null);
@@ -116,7 +116,7 @@ pub fn update(self: *Builder) !void {
             .insert => |change| {
                 const id = change.id orelse transition.allocDoc();
                 try pendings.saveDocument(change.key, id, change.new_facets);
-                try change.new_facets.expand(allocator, &new_keys, schema);
+                try change.new_facets.expand(allocator, &new_keys, schema, .any);
                 try transition.change(id, null, new_keys.doc());
                 if (mapped) {
                     try transition.setKey(id, change.key);
@@ -127,8 +127,8 @@ pub fn update(self: *Builder) !void {
                     // hasn't changed
                     continue;
                 }
-                try change.old_facets.expand(allocator, &old_keys, schema);
-                try change.new_facets.expand(allocator, &new_keys, schema);
+                try change.old_facets.expand(allocator, &old_keys, schema, .sorted);
+                try change.new_facets.expand(allocator, &new_keys, schema, .sorted);
                 try transition.change(change.id, old_keys.doc(), new_keys.doc());
                 try pendings.saveDocument(change.key, change.id, change.new_facets);
             },
