@@ -2,12 +2,12 @@
 //
 //   <id>\t<name>:<value>\t<name>:<value>...\n
 //
-//   node scripts/off/export.mjs ../tags/off.sqlite | zig build import -Doptimize=ReleaseFast -- off-db [batch]
+//   node scripts/off/export.mjs ~/code/karl/openfoodfacts-products.jsonl | zig build import -Doptimize=ReleaseFast -- off-db [batch]
 //
 // With --text, the database is opened as one with text (see off.zig and
-// scripts/off/export-text.mjs), so that its text fields aren't indexed as sets:
+// export.mjs --text), so that its text fields aren't indexed as sets:
 //
-//   node scripts/off/export-text.mjs ../tags/off.sqlite | zig build import -Doptimize=ReleaseFast -- off-text-db --text
+//   node scripts/off/export.mjs ~/code/karl/openfoodfacts-products.jsonl --text | zig build import -Doptimize=ReleaseFast -- off-text-db --text
 //
 // Documents are queued 1000 at a time (Database.changes), and db.update() is
 // called every `batch` documents (default 50000) and once at the end, so the
