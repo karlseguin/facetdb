@@ -150,6 +150,10 @@ pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync) !*Sqli
         // without reading a value, which can be a 16MB payload
         self.empty_stmts[i] = try prepare(self.reader_conn, try std.fmt.bufPrint(&buf, "select 1 from {t} limit 1", .{table}));
     }
+
+    // One pool connection now, rather than in the first query that returns
+    // payloads: opening it costs more than most queries do.
+    self.pool.appendAssumeCapacity(try self.openPoolConn());
     return self;
 }
 
@@ -263,6 +267,10 @@ fn acquireConn(self: *Sqlite) !*PoolConn {
         }
     }
 
+    return self.openPoolConn();
+}
+
+fn openPoolConn(self: *Sqlite) !*PoolConn {
     const pc = try self.allocator.create(PoolConn);
     errdefer self.allocator.destroy(pc);
     const conn = try connect(self.path, self.sync, false);

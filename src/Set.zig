@@ -240,6 +240,33 @@ pub const Set = extern struct {
         return n;
     }
 
+    // a's documents that aren't in b. A new, unnamed set owned by the caller.
+    pub fn difference(allocator: Allocator, a: *const Set, b: *const Set) !*Set {
+        if (a.kind == .roaring) {
+            const handle = switch (b.kind) {
+                .roaring => c.roaring_bitmap_andnot(a.roaring, b.roaring),
+                .array => c.roaring_bitmap_copy(a.roaring),
+            } orelse return error.OutOfMemory;
+            errdefer c.roaring_bitmap_free(handle);
+            if (b.kind == .array and b.count != 0) {
+                const docs = b.array();
+                c.roaring_bitmap_remove_many(handle, docs.len, docs.ptr);
+            }
+            return initRoaring(allocator, "", handle);
+        }
+
+        const buf = try allocator.alloc(u32, a.count);
+        defer allocator.free(buf);
+        var n: usize = 0;
+        for (a.array()) |doc| {
+            if (b.contains(doc) == false) {
+                buf[n] = doc;
+                n += 1;
+            }
+        }
+        return initArray(allocator, "", buf[0..n]);
+    }
+
     // At least one of them is an array. If both are, the smaller one is first.
     fn arrayFirst(a: *const Set, b: *const Set) struct { *const Set, *const Set } {
         if (a.kind == .array and (b.kind == .roaring or a.count <= b.count)) {
@@ -354,6 +381,47 @@ pub const Set = extern struct {
         }
         return n;
     }
+
+    // Ors bit into marks[i * stride] for each docs[i] that's in the set. docs
+    // is sorted.
+    pub fn mark(self: *const Set, docs: []const u32, marks: []u8, stride: usize, bit: u8) void {
+        if (self.count == 0 or docs.len == 0) {
+            return;
+        }
+        // A few documents and a large set: looking each up costs less than
+        // walking the set (about mark_lookup_cost of its documents).
+        if (docs.len * mark_lookup_cost < self.count) {
+            for (docs, 0..) |doc, i| {
+                if (self.contains(doc)) {
+                    marks[i * stride] |= bit;
+                }
+            }
+            return;
+        }
+
+        var i: usize = 0;
+        var buf: [512]u32 = undefined;
+        var it = self.iterator();
+        while (true) {
+            const members = it.next(&buf);
+            if (members.len == 0) {
+                return;
+            }
+            for (members) |member| {
+                while (docs[i] < member) {
+                    i += 1;
+                    if (i == docs.len) {
+                        return;
+                    }
+                }
+                if (docs[i] == member) {
+                    marks[i * stride] |= bit;
+                }
+            }
+        }
+    }
+
+    const mark_lookup_cost = if (tuning.tiny) 2 else 16;
 
     // Up to out.len documents in ascending order, skipping the first
     // `offset`. Returns how many were written.
@@ -475,6 +543,25 @@ test "Set: operations against sorted slices" {
         try expectSet(intersection, both.items);
         try testing.expectEqual(both.items.len, Set.intersectCount(a, b));
         try testing.expectEqual(both.items.len, Set.intersectCount(b, a));
+
+        // difference
+        var only: std.ArrayList(u32) = .empty;
+        for (a_docs) |doc| {
+            if (std.mem.indexOfScalar(u32, b_docs, doc) == null) try only.append(arena, doc);
+        }
+        const without = try Set.difference(allocator, a, b);
+        defer without.destroy(allocator);
+        try expectSet(without, only.items);
+
+        // mark
+        const marks = try arena.alloc(u8, a_docs.len * 2 + 1);
+        @memset(marks, 0);
+        b.mark(a_docs, marks[1..], 2, 4);
+        for (a_docs, 0..) |doc, i| {
+            try testing.expectEqual(0, marks[i * 2]);
+            const expected: u8 = if (std.mem.indexOfScalar(u32, b_docs, doc) != null) 4 else 0;
+            try testing.expectEqual(expected, marks[i * 2 + 1]);
+        }
 
         // union
         var any: std.ArrayList(u32) = .empty;

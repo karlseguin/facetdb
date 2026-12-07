@@ -93,12 +93,15 @@ typedef struct {
 	uint32_t isolated_len;
 	// Full text search (facetdb_query.text). Facets with these names are text
 	// to search, not sets. Like a sort field, a document has one value per
-	// field (adding one replaces it). The first is the title: what the
-	// document is called. hierarchy_sep must be 0 or an ASCII byte from 0x03
-	// to 0x7F that isn't a letter or a digit (InvalidHierarchySep). At most
-	// 127 fields (TooManyTextFields). A text field can't be empty, repeated, a
-	// sort field or one of text_categories and text_attributes. Those can't be
-	// empty, repeated, in both lists, sort fields, or given without text fields
+	// field (adding one replaces it). The first is the title: what the document
+	// is called. It ranks higher than the other fields: a word found in it
+	// counts twice as much, a title with the query's words together, in order,
+	// ranks first, and a shorter title ranks a little higher. hierarchy_sep
+	// must be 0 or an ASCII byte from 0x03 to 0x7F that isn't a letter or a
+	// digit (InvalidHierarchySep). At most 127 fields (TooManyTextFields). A
+	// text field can't be empty, repeated, a sort field or one of
+	// text_categories and text_attributes. Those can't be empty, repeated, in
+	// both lists, sort fields, or given without text fields
 	// (InvalidTextFields). With text fields, the empty facet name is reserved
 	// for the text index (InvalidFacetName).
 	const facetdb_string *text_fields;

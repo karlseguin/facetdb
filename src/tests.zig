@@ -2937,6 +2937,23 @@ fn verifyText(t: *TextDb, model: []const TextModelDoc) !void {
         std.mem.sortUnstable(u32, docs, {}, std.sort.asc(u32));
         for (found.hits, docs) |hit, doc| try testing.expectEqual(hit.doc, doc);
 
+        // ranked as every document's own hit says: by tier, then score
+        const ranked_hits = try arena.dupe(fts.Hit, found.hits);
+        std.mem.sortUnstable(fts.Hit, ranked_hits, {}, struct {
+            fn before(_: void, a: fts.Hit, b: fts.Hit) bool {
+                switch (fts.Hit.tierOrder(a, b)) {
+                    .lt => return true,
+                    .gt => return false,
+                    .eq => {},
+                }
+                if (a.score != b.score) {
+                    return a.score > b.score;
+                }
+                return a.doc < b.doc;
+            }
+        }.before);
+        for (ranked_hits, result.docs) |hit, doc| try testing.expectEqual(hit.doc, doc);
+
         // a page is the same part of every result, however it's picked
         var page = try t.db.query(testing.allocator, .{ .text = q, .offset = 2, .limit = 3 });
         defer page.deinit();

@@ -176,8 +176,8 @@ pub fn run(q: Query, allocator: Allocator, snapshot: *Snapshot, schema: *const S
             return error.NoTextFields;
         }
         exec.text_within = try exec.textWithin();
-        const options: fts.Options = .{ .rank = q.limit != 0, .within = exec.text_within, .judging = q.judging };
-        if (try fts.search(allocator, exec.scratch, snapshot, schema, q.text, options)) |found| {
+        exec.text_all_searcher = .init(allocator, exec.scratch, snapshot, schema, .{ .rank = q.limit != 0, .within = exec.text_within, .judging = q.judging });
+        if (try exec.text_all_searcher.?.search(q.text)) |found| {
             exec.text_all = found;
             exec.text_all_set = try exec.own(found.matches);
         } else {
@@ -186,7 +186,11 @@ pub fn run(q: Query, allocator: Allocator, snapshot: *Snapshot, schema: *const S
     }
     const main = try exec.intersect(null);
     const matches = main.set;
-    exec.text_main = if (main.any) exec.text_any else exec.text_all;
+    if (main.any) {
+        exec.text_main = &exec.text_any_searcher.?;
+    } else if (exec.text_all != null) {
+        exec.text_main = &exec.text_all_searcher.?;
+    }
 
     return .{
         .total = matches.count,
@@ -218,16 +222,16 @@ const Exec = struct {
     // with any word) ...
     text_all: ?fts.Result = null,
     text_all_set: ?*const Set = null,
+    text_all_searcher: ?fts.Searcher = null,
     // The documents every count is of, if the clauses leave out some (see
     // textWithin): the text search only looks at these.
     text_within: ?*const Set = null,
     // ... and with any word, for when the clauses leave none of the former
     // (see intersect). Searched for when needed.
-    text_any: ?fts.Result = null,
     text_any_set: ?*const Set = null,
-    text_any_searched: bool = false,
-    // the one the result's documents are from, which ranks them
-    text_main: ?fts.Result = null,
+    text_any_searcher: ?fts.Searcher = null,
+    // the search the result's documents are from, which ranks them
+    text_main: ?*const fts.Searcher = null,
 
     const Base = struct {
         name: []const u8,
@@ -237,6 +241,12 @@ const Exec = struct {
     fn deinit(self: *Exec) void {
         for (self.owned.items) |set| {
             set.destroy(self.gpa);
+        }
+        if (self.text_all_searcher) |*searcher| {
+            searcher.deinit();
+        }
+        if (self.text_any_searcher) |*searcher| {
+            searcher.deinit();
         }
     }
 
@@ -288,7 +298,7 @@ const Exec = struct {
         const all = try self.intersectClauses(without, self.text_all_set);
         const found = self.text_all orelse return .{ .set = all };
         // with fewer words, or none with all of them, it's already any
-        if (all.count != 0 or found.partial or found.hits.len == 0 or found.words < 2) {
+        if (all.count != 0 or found.partial or found.matches.count == 0 or found.words < 2) {
             return .{ .set = all };
         }
         const any = try self.textAny() orelse return .{ .set = all };
@@ -331,11 +341,9 @@ const Exec = struct {
     }
 
     fn textAny(self: *Exec) !?*const Set {
-        if (self.text_any_searched == false) {
-            self.text_any_searched = true;
-            const options: fts.Options = .{ .rank = self.q.limit != 0, .any = true, .within = self.text_within, .judging = self.q.judging };
-            if (try fts.search(self.gpa, self.scratch, self.snapshot, self.schema, self.q.text, options)) |found| {
-                self.text_any = found;
+        if (self.text_any_searcher == null) {
+            self.text_any_searcher = .init(self.gpa, self.scratch, self.snapshot, self.schema, .{ .rank = self.q.limit != 0, .any = true, .within = self.text_within, .judging = self.q.judging });
+            if (try self.text_any_searcher.?.search(self.q.text)) |found| {
                 self.text_any_set = try self.own(found.matches);
             }
         }
@@ -389,8 +397,8 @@ const Exec = struct {
         const len: usize = @min(q.limit, matches.count - q.offset);
         const docs = try arena.alloc(u32, len);
 
-        if (self.text_main) |found| {
-            try self.rank(found.hits, matches, sorted, docs);
+        if (self.text_main) |searcher| {
+            try self.rank(searcher, matches, sorted, docs);
             return docs;
         }
 
@@ -424,49 +432,64 @@ const Exec = struct {
         return docs;
     }
 
-    const Ranked = struct {
-        hit: fts.Hit,
-        value: f64,
-    };
+    // The matches by tier, then the sort or score. Only they are ranked, not
+    // everything the text found: the clauses can leave a few of thousands.
+    fn rank(self: *Exec, searcher: *const fts.Searcher, matches: *const Set, sorted: ?*const Sorted, out: []u32) !void {
+        const docs = try self.scratch.alloc(u32, matches.count);
+        std.debug.assert(matches.range(0, docs) == docs.len);
+        const hits = try self.scratch.alloc(fts.Hit, docs.len);
+        try searcher.rank(docs, hits);
 
-    // The text's hits that match, by tier, then the sort or score.
-    fn rank(self: *Exec, hits: []const fts.Hit, matches: *const Set, sorted: ?*const Sorted, out: []u32) !void {
-        const list = try self.scratch.alloc(Ranked, matches.count);
-        var len: usize = 0;
-        for (hits) |hit| {
-            // matches is the hits, or fewer of them when there are clauses
-            if (matches.count != hits.len and matches.contains(hit.doc) == false) {
-                continue;
-            }
-            list[len] = .{ .hit = hit, .value = if (sorted) |index| index.get(hit.doc) else 0 };
-            len += 1;
+        const desc = if (self.q.sort) |s| s.desc else false;
+        const keys = try self.scratch.alloc(u128, docs.len);
+        for (keys, hits) |*key, hit| {
+            key.* = rankKey(hit, if (sorted) |index| index.get(hit.doc) else null, desc);
         }
-        std.debug.assert(len == matches.count);
-
-        const Context = struct {
-            sorted: bool,
-            desc: bool,
-
-            fn before(ctx: @This(), a: Ranked, b: Ranked) bool {
-                switch (fts.Hit.tierOrder(a.hit, b.hit)) {
-                    .lt => return true,
-                    .gt => return false,
-                    .eq => {},
-                }
-                if (ctx.sorted) {
-                    return Entry.before(ctx.desc, .{ .value = a.value, .doc = a.hit.doc }, .{ .value = b.value, .doc = b.hit.doc });
-                }
-                if (a.hit.score != b.hit.score) {
-                    return a.hit.score > b.hit.score;
-                }
-                return a.hit.doc < b.hit.doc;
-            }
-        };
-        const ctx: Context = .{ .sorted = sorted != null, .desc = if (self.q.sort) |s| s.desc else false };
-        const top = selectFirst(Ranked, list, self.q.offset + out.len, ctx, Context.before);
-        for (top[self.q.offset..], out) |r, *doc| {
-            doc.* = r.hit.doc;
+        const top = selectFirst(u128, keys, self.q.offset + out.len, {}, std.sort.asc(u128));
+        for (top[self.q.offset..], out) |key, *doc| {
+            doc.* = rankKeyDoc(key, sorted != null and desc);
         }
+    }
+
+    // Where a hit is in the results, as a number (the smallest is first), so
+    // that picking a page out of thousands of hits compares numbers. From the
+    // highest bits: the tier (fts.Hit.tierOrder), then the sort's order
+    // (Entry.before) or, without one, the best score, then the lowest id.
+    //   8 bits: the words it doesn't have
+    //   1 bit: it isn't what the query names
+    //   1 bit: it has no value to sort by
+    //   64 bits: the value or the score
+    //   32 bits: the document
+    fn rankKey(hit: fts.Hit, value: ?f64, desc: bool) u128 {
+        const tier: u128 = (@as(u128, std.math.maxInt(u8) - hit.covered) << 1) | @intFromBool(hit.isa == false);
+        var missing = false;
+        var order: u64 = 0;
+        var doc = hit.doc;
+        if (value) |v| {
+            if (Sorted.isMissing(v)) {
+                missing = true;
+            } else if (desc) {
+                order = ~ordered(v);
+                doc = ~doc;
+            } else {
+                order = ordered(v);
+            }
+        } else {
+            order = ~ordered(hit.score);
+        }
+        return (tier << 97) | (@as(u128, @intFromBool(missing)) << 96) | (@as(u128, order) << 32) | doc;
+    }
+
+    fn rankKeyDoc(key: u128, desc: bool) u32 {
+        const doc: u32 = @truncate(key);
+        const missing = key & (1 << 96) != 0;
+        return if (desc and missing == false) ~doc else doc;
+    }
+
+    // A number (not NaN) as an integer with the same order. -0 is 0.
+    fn ordered(value: f64) u64 {
+        const bits: u64 = @bitCast(value + 0.0);
+        return if (bits >> 63 != 0) ~bits else bits | (1 << 63);
     }
 
     const Collector = struct {
@@ -895,4 +918,53 @@ pub fn selectFirst(comptime T: type, items: []T, n: usize, ctx: anytype, comptim
     }
     std.mem.sortUnstable(T, heap, ctx, before);
     return heap;
+}
+
+const testing = @import("testing.zig");
+test "query: rankKey orders like the tier, then the sort or score" {
+    var prng: std.Random.DefaultPrng = .init(11);
+    const random = prng.random();
+
+    const values = [_]f64{ -2.5, -0.0, 0, 1, 1.5, 300, Sorted.missing };
+    const scores = [_]f32{ -0.25, 0, 0.5, 4, 9.75 };
+    for (0..5000) |_| {
+        var hits: [2]fts.Hit = undefined;
+        var sort_values: [2]f64 = undefined;
+        for (&hits, &sort_values) |*hit, *value| {
+            hit.* = .{
+                .doc = random.uintLessThan(u32, 4),
+                .covered = random.uintLessThan(u8, 3),
+                .isa = random.boolean(),
+                .score = scores[random.uintLessThan(usize, scores.len)],
+            };
+            value.* = values[random.uintLessThan(usize, values.len)];
+        }
+        if (hits[0].doc == hits[1].doc) {
+            continue;
+        }
+        const a, const b = hits;
+        const tier = fts.Hit.tierOrder(a, b);
+
+        // by score
+        const by_score = switch (tier) {
+            .lt => true,
+            .gt => false,
+            .eq => if (a.score != b.score) a.score > b.score else a.doc < b.doc,
+        };
+        try testing.expectEqual(by_score, Exec.rankKey(a, null, false) < Exec.rankKey(b, null, false));
+        try testing.expectEqual(a.doc, Exec.rankKeyDoc(Exec.rankKey(a, null, false), false));
+
+        // by a sort field
+        for ([_]bool{ false, true }) |desc| {
+            const by_value = switch (tier) {
+                .lt => true,
+                .gt => false,
+                .eq => Exec.Entry.before(desc, .{ .value = sort_values[0], .doc = a.doc }, .{ .value = sort_values[1], .doc = b.doc }),
+            };
+            const key_a = Exec.rankKey(a, sort_values[0], desc);
+            const key_b = Exec.rankKey(b, sort_values[1], desc);
+            try testing.expectEqual(by_value, key_a < key_b);
+            try testing.expectEqual(a.doc, Exec.rankKeyDoc(key_a, desc));
+        }
+    }
 }

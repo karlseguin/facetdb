@@ -26,6 +26,7 @@ const std = @import("std");
 
 const Set = @import("Set.zig").Set;
 const Snapshot = @import("Snapshot.zig");
+const tuning = @import("tuning.zig");
 
 const Schema = Snapshot.Schema;
 const Allocator = std.mem.Allocator;
@@ -735,9 +736,7 @@ pub const Hit = struct {
 };
 
 pub const Result = struct {
-    // in doc id order
-    hits: []Hit,
-    // the hits' documents (gpa-owned)
+    // the documents that match (gpa-owned)
     matches: *Set,
     // no document matched every word, these match some
     partial: bool,
@@ -746,16 +745,15 @@ pub const Result = struct {
 };
 
 pub const Options = struct {
-    // Without it, only the hits' covered is set: what's needed to know which
-    // documents match.
+    // Searcher.rank will be called, to rank the matches
     rank: bool = true,
     // Documents with any of the words, even when some have all of them: the
     // query's clauses can leave none of those.
     any: bool = false,
-    // Only these documents can be hits: what the query's clauses leave of
+    // Only these documents can match: what the query's clauses leave of
     // every count (see Query's textWithin). It changes which documents are
-    // looked at, not how one is judged: a hit is the same with or without
-    // it, but "every word" and partial are about these documents.
+    // looked at, not how one is judged: a document matches the same with or
+    // without it, but "every word" and partial are about these documents.
     within: ?*const Set = null,
     judging: Judging = .auto,
 };
@@ -800,6 +798,13 @@ const QueryWord = struct {
     category: ?*const Set = null,
     attribute: ?*const Set = null,
     contra_set: ?*const Set = null,
+    // texts merged too: no other document has the word in its text
+    text_set: ?*const Set = null,
+    // No other document has the word negated in its text, which contradicts
+    // it: "alcohol" in a "non-alcoholic" one. The trigrams of the negated
+    // word find every document with one (and some without), as texts does
+    // for the word itself. null for none.
+    negated: ?*const Set = null,
 
     // What building its candidates costs, roughly: the sum of its sets.
     fn estimate(self: *const QueryWord, snapshot: *const Snapshot) u64 {
@@ -814,22 +819,52 @@ const QueryWord = struct {
     }
 };
 
-// null when text has no words to search for. hits is allocated with scratch.
-pub fn search(gpa: Allocator, scratch: Allocator, snapshot: *const Snapshot, schema: *const Schema, query: []const u8, options: Options) !?Result {
-    var searcher: Searcher = .{ .gpa = gpa, .scratch = scratch, .snapshot = snapshot, .schema = schema, .options = options };
+// What checking every document against the text finds, with none of search's
+// shortcuts: search has to find exactly these, and rank them like this (tests
+// use it). null when text has no words to search for. hits is allocated with
+// scratch.
+pub const Everything = struct {
+    // in doc id order
+    hits: []Hit,
+    // the hits' documents (gpa-owned)
+    matches: *Set,
+    partial: bool,
+    words: usize,
+};
+
+pub fn searchEverything(gpa: Allocator, scratch: Allocator, snapshot: *const Snapshot, schema: *const Schema, query: []const u8, options: Options) !?Everything {
+    var searcher: Searcher = .init(gpa, scratch, snapshot, schema, options);
     defer searcher.deinit();
-    return searcher.run(query);
+    if (try searcher.prepare(query) == false) {
+        return null;
+    }
+
+    const docs = options.within orelse snapshot.all;
+    var hits: std.ArrayList(Hit) = .empty;
+    if (options.any == false or searcher.words.len == 1) {
+        try searcher.evaluateAll(docs, @intCast(searcher.words.len), &hits);
+    }
+    var partial = false;
+    if (hits.items.len == 0 and searcher.words.len > 1) {
+        try searcher.evaluateAll(docs, 1, &hits);
+        partial = true;
+    }
+
+    const ids = try scratch.alloc(u32, hits.items.len);
+    for (ids, hits.items) |*id, hit| id.* = hit.doc;
+    return .{
+        .hits = hits.items,
+        .matches = try Set.init(gpa, "", ids),
+        .partial = partial and hits.items.len != 0,
+        .words = searcher.words.len,
+    };
 }
 
-// search, checking every document rather than the candidates: what search
-// finds has to be exactly this (tests use it).
-pub fn searchEverything(gpa: Allocator, scratch: Allocator, snapshot: *const Snapshot, schema: *const Schema, query: []const u8, options: Options) !?Result {
-    var searcher: Searcher = .{ .gpa = gpa, .scratch = scratch, .snapshot = snapshot, .schema = schema, .options = options, .everything = true };
-    defer searcher.deinit();
-    return searcher.run(query);
-}
-
-const Searcher = struct {
+// A text search: which documents match (search), then what ranks the ones
+// that are left once the query's clauses are applied (rank). Those are two
+// steps because the second is the expensive one, a pass over the document's
+// words, and a page only needs it for the documents it's picked from.
+pub const Searcher = struct {
     gpa: Allocator,
     scratch: Allocator,
     snapshot: *const Snapshot,
@@ -839,11 +874,14 @@ const Searcher = struct {
     owned: std.ArrayList(*const Set) = .empty,
     // documents in a category (only if a word names one)
     categorized: ?*const Set = null,
-    // check every document, not just the candidates (see searchEverything)
-    everything: bool = false,
     options: Options = .{},
 
-    fn deinit(self: *Searcher) void {
+    // scratch has to outlive the searcher: the words are allocated with it.
+    pub fn init(gpa: Allocator, scratch: Allocator, snapshot: *const Snapshot, schema: *const Schema, options: Options) Searcher {
+        return .{ .gpa = gpa, .scratch = scratch, .snapshot = snapshot, .schema = schema, .options = options };
+    }
+
+    pub fn deinit(self: *Searcher) void {
         for (self.owned.items) |set| set.destroy(self.gpa);
     }
 
@@ -859,7 +897,9 @@ const Searcher = struct {
         return self.own(try Set.initArray(self.gpa, "", &.{}));
     }
 
-    fn run(self: *Searcher, query: []const u8) !?Result {
+    // The query's words, and what each can be found by. false when there are
+    // no words to search for.
+    fn prepare(self: *Searcher, query: []const u8) !bool {
         const scratch = self.scratch;
 
         var analyzer: Analyzer = .{};
@@ -881,90 +921,245 @@ const Searcher = struct {
             try words.append(scratch, .{ .text = w.text, .neg = w.neg });
         }
         if (words.items.len == 0) {
-            return null;
+            return false;
         }
         self.words = words.items;
         for (self.words) |*w| {
             try self.candidates(w);
         }
 
-        for (self.words) |w| {
-            if (w.category_word) {
-                self.categorized = try self.categorizedDocs();
-                break;
+        if (self.options.rank) {
+            for (self.words) |w| {
+                if (w.category_word) {
+                    self.categorized = try self.categorizedDocs();
+                    break;
+                }
             }
         }
+        return true;
+    }
 
-        // When few documents can be hits, they're judged as they are: that's
+    // The documents that match. null when text has no words to search for.
+    pub fn search(self: *Searcher, query: []const u8) !?Result {
+        if (try self.prepare(query) == false) {
+            return null;
+        }
+        const scratch = self.scratch;
+        const words = self.words;
+        const count: u8 = @intCast(words.len);
+
+        // When few documents can match, they're judged as they are: that's
         // cheaper than building the candidates to narrow them down.
         const within = self.options.within;
-        var direct = self.everything;
+        var direct = false;
         if (within) |set| switch (self.options.judging) {
             .candidates => {},
             .within => direct = true,
             .auto => {
                 var estimate: u64 = 0;
-                for (self.words) |*w| {
+                for (words) |*w| {
                     estimate += w.estimate(self.snapshot);
                 }
-                if (@as(u64, set.count) * self.words.len * evaluate_cost <= estimate) {
+                if (@as(u64, set.count) * words.len * evaluate_cost <= estimate) {
                     direct = true;
                 }
             },
         };
 
-        // every word
-        const sets = try scratch.alloc(*const Set, self.words.len);
-        var all: *const Set = undefined;
-        if (direct) {
-            all = within orelse self.snapshot.all;
-        } else {
-            for (sets, self.words) |*s, *w| {
-                s.* = try self.merge(w);
-            }
-            std.mem.sortUnstable(*const Set, sets, {}, struct {
-                fn lessThan(_: void, a: *const Set, b: *const Set) bool {
-                    return a.count < b.count;
-                }
-            }.lessThan);
-            all = within orelse sets[0];
-            for (sets[(if (within == null) 1 else 0)..]) |set| {
-                if (all.count == 0) {
-                    break;
-                }
-                all = try self.own(try Set.intersect(self.gpa, all, set));
+        // Each word's candidates, and those of them that have it for sure.
+        const sets = try scratch.alloc(*const Set, words.len);
+        const sures = try scratch.alloc(?*const Set, words.len);
+        if (direct == false) {
+            for (sets, sures, words) |*set, *sure, *w| {
+                set.* = try self.merge(w);
+                sure.* = try self.sureOf(w);
             }
         }
 
-        var hits: std.ArrayList(Hit) = .empty;
-        if (self.options.any == false or self.words.len == 1) {
-            try self.evaluateAll(all, @intCast(self.words.len), &hits);
+        // every word
+        var matches: ?*Set = null;
+        errdefer if (matches) |set| set.destroy(self.gpa);
+        if (self.options.any == false or words.len == 1) {
+            var all: *const Set = undefined;
+            var sure: ?*const Set = null;
+            if (direct) {
+                all = within.?;
+            } else {
+                const sorted = try scratch.dupe(*const Set, sets);
+                std.mem.sortUnstable(*const Set, sorted, {}, struct {
+                    fn lessThan(_: void, a: *const Set, b: *const Set) bool {
+                        return a.count < b.count;
+                    }
+                }.lessThan);
+                all = within orelse sorted[0];
+                for (sorted[(if (within == null) 1 else 0)..]) |set| {
+                    if (all.count == 0) {
+                        break;
+                    }
+                    all = try self.own(try Set.intersect(self.gpa, all, set));
+                }
+
+                // the candidates that every word is sure of
+                sure = all;
+                for (sures) |word_sure| {
+                    const set = word_sure orelse {
+                        sure = null;
+                        break;
+                    };
+                    if (sure.?.count == 0) {
+                        break;
+                    }
+                    sure = try self.own(try Set.intersect(self.gpa, sure.?, set));
+                }
+            }
+            matches = try self.judge(all, sure, count);
         }
 
         // or, when none matches every word, any of them
         var partial = false;
-        if (hits.items.len == 0 and self.words.len > 1) {
-            var any = all;
-            if (direct == false) {
+        if ((if (matches) |set| set.count == 0 else true) and words.len > 1) {
+            if (matches) |set| {
+                set.destroy(self.gpa);
+                matches = null;
+            }
+            var any: *const Set = undefined;
+            var sure: ?*const Set = null;
+            if (direct) {
+                any = within.?;
+            } else {
                 any = try self.own(try Set.unionAll(self.gpa, sets));
+                var known: std.ArrayList(*const Set) = .empty;
+                for (sures) |word_sure| {
+                    if (word_sure) |set| {
+                        try known.append(scratch, set);
+                    }
+                }
+                sure = try self.unionOf(known.items);
                 if (within) |set| {
                     any = try self.own(try Set.intersect(self.gpa, any, set));
+                    if (sure) |known_set| {
+                        sure = try self.own(try Set.intersect(self.gpa, known_set, set));
+                    }
                 }
             }
-            try self.evaluateAll(any, 1, &hits);
+            matches = try self.judge(any, sure, 1);
             partial = true;
         }
 
-        const ids = try scratch.alloc(u32, hits.items.len);
-        for (ids, hits.items) |*id, hit| id.* = hit.doc;
         return .{
-            .hits = hits.items,
-            .matches = try Set.init(self.gpa, "", ids),
-            .partial = partial and hits.items.len != 0,
-            .words = self.words.len,
+            .matches = matches.?,
+            .partial = partial and matches.?.count != 0,
+            .words = words.len,
         };
     }
 
+    // The documents of set with at least min_covered of the words: those of
+    // sure (which are in set, and known to have them), and the others that
+    // their text says so of. A new set, owned by the caller.
+    fn judge(self: *Searcher, set: *const Set, sure: ?*const Set, min_covered: u8) !*Set {
+        var unsure = set;
+        if (sure) |known| {
+            if (known.count == set.count) {
+                return Set.unionAll(self.gpa, &.{known});
+            }
+            if (known.count != 0) {
+                unsure = try self.own(try Set.difference(self.gpa, set, known));
+            }
+        }
+
+        var ids: std.ArrayList(u32) = .empty;
+        var buf: [512]u32 = undefined;
+        var it = unsure.iterator();
+        while (true) {
+            const docs = it.next(&buf);
+            if (docs.len == 0) break;
+            for (docs) |doc| {
+                if (self.evaluate(doc, false, null).covered >= min_covered) {
+                    try ids.append(self.scratch, doc);
+                }
+            }
+        }
+        const found = try Set.init(self.gpa, "", ids.items);
+        const known = sure orelse return found;
+        if (known.count == 0) {
+            return found;
+        }
+        defer found.destroy(self.gpa);
+        return Set.unionAll(self.gpa, &.{ found, known });
+    }
+
+    // What ranks each of docs, which are sorted and all match. Only with
+    // Options.rank.
+    pub fn rank(self: *const Searcher, docs: []const u32, hits: []Hit) !void {
+        std.debug.assert(self.options.rank);
+        std.debug.assert(docs.len == hits.len);
+        if (docs.len == 0) {
+            return;
+        }
+        const words = self.words;
+        // Each is judged as it is when they're few (see search: the words'
+        // sets aren't merged), or when there are so many, of a query with
+        // that many words, that the marks would take too much memory.
+        var one_by_one = docs.len * words.len > max_marks;
+        for (words) |w| {
+            one_by_one = one_by_one or w.merged == false;
+        }
+        if (one_by_one) {
+            for (docs, hits) |doc, *hit| {
+                hit.* = self.evaluate(doc, true, null);
+            }
+            return;
+        }
+
+        // What the words' sets say of each document, a byte per word, found
+        // for all of docs at once: walking a set next to them costs far less
+        // than looking each of them up in it.
+        const marks = try self.scratch.alloc(u8, docs.len * words.len);
+        @memset(marks, 0);
+        for (words, 0..) |w, i| {
+            const of_word = marks[i..];
+            const sets = [_]struct { ?*const Set, u8 }{
+                .{ w.category, Marks.category },
+                .{ w.attribute, Marks.attribute },
+                .{ w.contra_set, Marks.contra },
+                .{ w.text_set, Marks.text },
+                .{ w.negated, Marks.text },
+            };
+            for (sets) |entry| {
+                const set, const bit = entry;
+                if (set) |members| {
+                    members.mark(docs, of_word, words.len, bit);
+                }
+            }
+        }
+        if (self.categorized) |set| {
+            set.mark(docs, marks, words.len, Marks.categorized);
+        }
+        for (docs, hits, 0..) |doc, *hit, i| {
+            hit.* = self.evaluate(doc, true, marks[i * words.len ..][0..words.len]);
+        }
+    }
+
+    const max_marks = if (tuning.tiny) 48 else 1 << 24;
+
+    // A document's byte for a word (see rank).
+    const Marks = struct {
+        // it's in one of the word's categories, attributes, or labels of the
+        // opposite sense
+        const category: u8 = 1;
+        const attribute: u8 = 2;
+        const contra: u8 = 4;
+        // Its text can have the word, or the word negated. Without it, the
+        // text has neither, and isn't read for this word: most documents
+        // that "tea" finds are teas that aren't called one.
+        const text: u8 = 8;
+        // In the first word's byte, for the document: it's in a category
+        // (Searcher.categorized).
+        const categorized: u8 = 16;
+    };
+
+    // Every document of set with at least min_covered of the words, as its
+    // text and labels say: what search's shortcuts have to agree with.
     fn evaluateAll(self: *Searcher, set: *const Set, min_covered: u8, hits: *std.ArrayList(Hit)) !void {
         var buf: [512]u32 = undefined;
         var it = set.iterator();
@@ -972,7 +1167,7 @@ const Searcher = struct {
             const docs = it.next(&buf);
             if (docs.len == 0) break;
             for (docs) |doc| {
-                const hit = self.evaluate(doc);
+                const hit = self.evaluate(doc, self.options.rank, null);
                 if (hit.covered >= min_covered) {
                     try hits.append(self.scratch, hit);
                 }
@@ -1022,6 +1217,14 @@ const Searcher = struct {
         word.category = try self.unionOf(category.items);
         word.attribute = try self.unionOf(attribute.items);
         word.contra_set = try self.unionOf(contra.items);
+        word.text_set = try self.unionOf(word.texts.items);
+        if (word.neg == false) {
+            // nothing contradicts a negated word (see evaluate)
+            const negated = try self.andTrigrams(.init(word.text[0..prefixLen(word.text.len)], true));
+            if (negated.count != 0) {
+                word.negated = negated;
+            }
+        }
         word.merged = true;
 
         var found: std.ArrayList(*const Set) = .empty;
@@ -1043,6 +1246,33 @@ const Searcher = struct {
             1 => sets[0],
             else => try self.own(try Set.unionAll(self.gpa, sets)),
         };
+    }
+
+    // The documents that have the word whatever their text says: those of
+    // its labels (merge has them), but for the ones that could contradict
+    // it, with a label of the opposite sense or the word negated in their
+    // text. null for none.
+    fn sureOf(self: *Searcher, word: *const QueryWord) !?*const Set {
+        std.debug.assert(word.merged);
+        var sets: [2]*const Set = undefined;
+        var len: usize = 0;
+        for ([_]?*const Set{ word.category, word.attribute }) |maybe| {
+            if (maybe) |set| {
+                sets[len] = set;
+                len += 1;
+            }
+        }
+        const labeled = try self.unionOf(sets[0..len]) orelse return null;
+
+        len = 0;
+        for ([_]?*const Set{ word.negated, word.contra_set }) |maybe| {
+            if (maybe) |set| {
+                sets[len] = set;
+                len += 1;
+            }
+        }
+        const contra = try self.unionOf(sets[0..len]) orelse return labeled;
+        return try self.own(try Set.difference(self.gpa, labeled, contra));
     }
 
     // The labels the word names (with its alternative spellings), with the
@@ -1166,7 +1396,9 @@ const Searcher = struct {
         return self.own(try Set.unionAll(self.gpa, sets.items));
     }
 
-    fn evaluate(self: *Searcher, doc: u32) Hit {
+    // full: what ranks it too, not only how many words it has. marks: what
+    // the words' sets say of it, already looked up (see rank).
+    fn evaluate(self: *const Searcher, doc: u32, full: bool, marks: ?[]const u8) Hit {
         const encoded = self.snapshot.docText(doc);
         var hit: Hit = .{ .doc = doc, .covered = 0, .isa = false, .score = 0 };
 
@@ -1174,12 +1406,20 @@ const Searcher = struct {
         var other_category = false;
         var head_category = false;
         var head_title: u8 = 0;
+        // is every word in the title?
+        var titled = true;
 
         for (self.words, 0..) |*w, wi| {
             var title: u8 = 0;
             var other: u8 = 0;
             var contra = false;
             var it: Words = .init(encoded);
+            if (marks) |m| {
+                if (m[wi] & Marks.text == 0) {
+                    // nothing to find
+                    it.pos = encoded.len;
+                }
+            }
             while (it.next()) |t| {
                 if (t.neg == w.neg) {
                     const g = gradeWord(w, t.text);
@@ -1190,9 +1430,15 @@ const Searcher = struct {
                 }
             }
 
+            titled = titled and title >= 2;
+
             var category = false;
             var attribute = false;
-            if (w.merged) {
+            if (marks) |m| {
+                category = m[wi] & Marks.category != 0;
+                attribute = m[wi] & Marks.attribute != 0;
+                contra = contra or m[wi] & Marks.contra != 0;
+            } else if (w.merged) {
                 if (w.category) |set| {
                     category = set.contains(doc);
                 }
@@ -1238,19 +1484,26 @@ const Searcher = struct {
                 other_category = true;
             }
         }
-        if (hit.covered == 0 or self.options.rank == false) return hit;
+        if (hit.covered == 0 or full == false) return hit;
 
         // The last word is what it is (chicken *soup*). When a category has
         // that name, the category decides: root beer isn't a beer. Unless
         // the query named its category another way: an "alcohol free beer"
         // can be filed under alcohol-free beverages.
         const head = &self.words[self.words.len - 1];
-        const uncategorized = if (self.categorized) |set| set.contains(doc) == false else true;
+        const uncategorized = if (self.categorized) |set| blk: {
+            if (marks) |m| {
+                break :blk m[0] & Marks.categorized == 0;
+            }
+            break :blk set.contains(doc) == false;
+        } else true;
         hit.isa = head_category or (head_title >= 2 and (head.category_word == false or other_category or uncategorized));
 
         // The words next to each other in the title, in order. Then it says
         // so outright: "root beer" is a root beer, whatever its category.
-        if (self.words.len > 1 and self.inTitle(encoded)) {
+        // (Only looked for when each word is in the title, which is most of
+        // what looking for it costs.)
+        if (self.words.len > 1 and titled and self.inTitle(encoded)) {
             hit.score += 1;
             hit.isa = true;
         }
