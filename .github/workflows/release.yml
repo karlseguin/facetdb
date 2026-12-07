@@ -1,0 +1,81 @@
+# Builds libfacetdb (shared and static, plus the header) for every supported
+# platform and attaches one archive per platform to the release. Zig
+# cross-compiles them all from linux. Run by hand (Actions > release > Run
+# workflow), it builds the archives as workflow artifacts only.
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.0
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { platform: linux-x86_64, target: x86_64-linux-gnu }
+          - { platform: linux-aarch64, target: aarch64-linux-gnu }
+          - { platform: macos-x86_64, target: x86_64-macos }
+          - { platform: macos-aarch64, target: aarch64-macos }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      # zig build lib uses llvm-objcopy to make every symbol but facetdb_*
+      # local in libfacetdb.a.
+      - run: sudo apt-get update && sudo apt-get install -y llvm
+      - name: build
+        env:
+          # the release's tag, or the commit when run by hand
+          VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+        run: |
+          name="facetdb-${VERSION}-${{ matrix.platform }}"
+          zig build lib -Doptimize=fast -Dtarget=${{ matrix.target }} --prefix "out/$name"
+          if [ -f "out/$name/lib/libfacetdb.so" ]; then
+            # Debug info is most of an ELF library. The symbol table stays,
+            # so profiles still name functions.
+            llvm-objcopy --strip-debug "out/$name/lib/libfacetdb.so"
+          fi
+          cp LICENSE README.md "out/$name/"
+          tar -czf "$name.tar.gz" -C out "$name"
+          tar -tzvf "$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: facetdb-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum facetdb-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" facetdb-*.tar.gz SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
