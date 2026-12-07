@@ -557,7 +557,7 @@ fn benchUpdates(arena: std.mem.Allocator, path: [:0]const u8) !void {
             }
             const brand = try std.fmt.allocPrint(arena, "bench-{d}", .{random.uintLessThan(u32, 5000)});
             try facets.append(arena, facet("brand", brand));
-            try db.insertDocument(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
+            try db.insertDocument(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr }, null);
         }
         const t1 = now();
         try db.update();

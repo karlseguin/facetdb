@@ -25,6 +25,12 @@ clauses: []const Clause = &.{},
 // is ignored. Without Config.text_fields, it's an error (NoTextFields).
 text: []const u8 = "",
 
+// What identifies each document in the result: Result.docs (and keys), or
+// also Result.payloads.
+results: Results = .ids,
+// Result.json too: the whole result as one JSON object (see json.zig).
+format: Format = .structs,
+
 // Force how to sorts/counts/searches text. Used for testing
 sorting: Sorting = .auto,
 counting: Counting = .auto,
@@ -61,6 +67,17 @@ const Sort = struct {
     desc: bool = false,
 };
 
+pub const Results = enum {
+    ids,
+    payloads,
+};
+
+pub const Format = enum {
+    structs,
+    // Payloads in JSON need a JSON Config.payload_mode (error.PayloadsNotJson)
+    json,
+};
+
 pub const Counting = enum {
     auto,
     forward, // one pass over the matching documents, using the forward index
@@ -90,6 +107,13 @@ pub const Result = struct {
     docs: []const u32,
     // Mapped id mode: the key of each of docs (set by the Database)
     keys: []const []const u8 = &.{},
+    // Query.results == .payloads: the payload of each of docs, null when it
+    // has none. At most fdb.max_result_len bytes in all
+    // (error.ResultTooLarge). Payloads are read after the query: an update since this
+    // generation can make one newer, or missing. Set by the Database.
+    payloads: []const ?[]const u8 = &.{},
+    // Query.format == .json (set by the Database)
+    json: []const u8 = "",
     facets: []const Panel, // One per Query.facets, in the same order
     generation: u64,
     // No document matched every word of Query.text, these match some of them

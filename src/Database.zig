@@ -1,6 +1,7 @@
 const std = @import("std");
 const fdb = @import("facetdb");
 
+const json = @import("json.zig");
 const text = @import("text.zig");
 const Query = @import("Query.zig");
 const Sorted = @import("Sorted.zig");
@@ -18,6 +19,7 @@ builder: Builder,
 storage: Storage,
 allocator: Allocator,
 schema: Snapshot.Schema,
+payload_mode: fdb.PayloadMode,
 arena: std.heap.ArenaAllocator,
 // The current snapshot used by queries, builder replaces it
 current: Snapshot.Current,
@@ -65,6 +67,7 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
         .allocator = allocator,
         .builder = undefined,
         .current = undefined,
+        .payload_mode = config.payload_mode,
         .schema = .{
             .isolated = isolated,
             .sort_fields = sort_fields,
@@ -145,7 +148,14 @@ pub fn idMode(self: *const Database) fdb.IdMode {
 
 // The caller must deinit the result. In mapped id mode, result.keys are the
 // documents' keys (result.docs are internal ids, which are reused).
+//
+// Payloads are read from storage after the query, without blocking updates.
+// One that an update changed or deleted after this generation can be newer
+// than it, or missing (null).
 pub fn query(self: *Database, allocator: Allocator, q: Query) !Query.Result {
+    if (q.format == .json and q.results == .payloads and self.payload_mode.isJson() == false) {
+        return error.PayloadsNotJson;
+    }
     const snapshot = self.current.acquire();
     var result = q.run(allocator, snapshot, &self.schema) catch |err| {
         snapshot.release();
@@ -159,6 +169,28 @@ pub fn query(self: *Database, allocator: Allocator, q: Query) !Query.Result {
             key.* = snapshot.docKey(doc).?;
         }
         result.keys = keys;
+    }
+
+    if (q.results == .payloads) {
+        const arena = result.arena.allocator();
+        const payloads = try arena.alloc(?[]const u8, result.docs.len);
+        switch (self.idMode()) {
+            .mapped => try self.storage.getPayloads(arena, result.keys, payloads),
+            .raw => {
+                const bufs = try arena.alloc([4]u8, result.docs.len);
+                const keys = try arena.alloc([]const u8, result.docs.len);
+                for (bufs, keys, result.docs) |*buf, *key, doc| {
+                    buf.* = Storage.payloadKey(doc);
+                    key.* = buf;
+                }
+                try self.storage.getPayloads(arena, keys, payloads);
+            },
+        }
+        result.payloads = payloads;
+    }
+
+    if (q.format == .json) {
+        result.json = try json.write(result.arena.allocator(), &result, q.results, self.idMode());
     }
     return result;
 }
@@ -188,45 +220,62 @@ pub fn children(self: *Database, name: []const u8, value: []const u8) !ChildIter
     };
 }
 
-// Queues the document, replacing what it had. It isn't visible until update.
-// A document without facets is deleted.
+// Queues the document, replacing what it had (its payload too: a null or
+// empty one means it has none). It isn't visible until update. A document
+// without facets is deleted.
 // The indexes are arrays over the document ids
-pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets) !void {
+pub fn insertDocument(self: *Database, id: u32, facets: fdb.Facets, payload: ?[]const u8) !void {
     try self.expectMode(.raw);
-    try self.insert(&.fromId(id), facets);
+    try self.insert(&.fromId(id), facets, payload);
 }
 
 // insertDocument, for the mapped id mode
-pub fn insertKeyed(self: *Database, key: []const u8, facets: fdb.Facets) !void {
+pub fn insertKeyed(self: *Database, key: []const u8, facets: fdb.Facets, payload: ?[]const u8) !void {
     try self.expectMode(.mapped);
-    try self.insert(&try .fromKey(key), facets);
+    try self.insert(&try .fromKey(key), facets, payload);
 }
 
-fn insert(self: *Database, doc: *const Storage.DocRef, facets: fdb.Facets) !void {
+fn insert(self: *Database, doc: *const Storage.DocRef, facets: fdb.Facets, payload: ?[]const u8) !void {
     try self.validate(facets, true);
-    try self.storage.queueUpsert(self.allocator, doc, facets);
+    try self.validatePayload(payload);
+    try self.storage.queueUpsert(self.allocator, doc, facets, payload);
 }
 
 // Queues changes to the document's facets. It isn't visible until update.
 // Removes are applied first and an empty value removes every value of that
 // facet. Sort fields and text fields have one value, so adding one replaces the
 // old one (if there is any). If the document doesn't exist, it's created. If it
-// has no more facets, it's deleted.
-pub fn patchDocument(self: *Database, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
+// has no more facets, it's deleted, payload included. A null payload keeps
+// the document's, an empty one removes it.
+pub fn patchDocument(self: *Database, id: u32, add: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
     try self.expectMode(.raw);
-    try self.patch(&.fromId(id), add, remove);
+    try self.patch(&.fromId(id), add, remove, payload);
 }
 
 // patchDocument, for the mapped id mode
-pub fn patchKeyed(self: *Database, key: []const u8, add: fdb.Facets, remove: fdb.Facets) !void {
+pub fn patchKeyed(self: *Database, key: []const u8, add: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
     try self.expectMode(.mapped);
-    try self.patch(&try .fromKey(key), add, remove);
+    try self.patch(&try .fromKey(key), add, remove, payload);
 }
 
-fn patch(self: *Database, doc: *const Storage.DocRef, add: fdb.Facets, remove: fdb.Facets) !void {
+fn patch(self: *Database, doc: *const Storage.DocRef, add: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
     try self.validate(add, true);
     try self.validate(remove, false);
-    try self.storage.queuePatch(self.allocator, doc, add, remove);
+    try self.validatePayload(payload);
+    try self.storage.queuePatch(self.allocator, doc, add, remove, payload);
+}
+
+fn validatePayload(self: *const Database, payload: ?[]const u8) !void {
+    const p = payload orelse return;
+    if (p.len > fdb.max_payload_len) {
+        return error.PayloadTooLong;
+    }
+    // empty is no payload, not a JSON value
+    if (self.payload_mode == .json_checked and p.len != 0) {
+        if (try std.json.validate(self.allocator, p) == false) {
+            return error.InvalidJson;
+        }
+    }
 }
 
 fn expectMode(self: *const Database, mode: fdb.IdMode) !void {
@@ -292,32 +341,36 @@ pub const Changes = struct {
 
     // See Database.insertDocument. A change that fails validation isn't
     // added, the others stay.
-    pub fn insert(self: *Changes, id: u32, facets: fdb.Facets) !void {
+    pub fn insert(self: *Changes, id: u32, facets: fdb.Facets, payload: ?[]const u8) !void {
         try self.db.expectMode(.raw);
         try self.db.validate(facets, true);
-        try self.inner.upsert(&.fromId(id), facets);
+        try self.db.validatePayload(payload);
+        try self.inner.upsert(&.fromId(id), facets, payload);
     }
 
-    pub fn insertKeyed(self: *Changes, key: []const u8, facets: fdb.Facets) !void {
+    pub fn insertKeyed(self: *Changes, key: []const u8, facets: fdb.Facets, payload: ?[]const u8) !void {
         try self.db.expectMode(.mapped);
         const doc: Storage.DocRef = try .fromKey(key);
         try self.db.validate(facets, true);
-        try self.inner.upsert(&doc, facets);
+        try self.db.validatePayload(payload);
+        try self.inner.upsert(&doc, facets, payload);
     }
 
-    pub fn patch(self: *Changes, id: u32, add: fdb.Facets, remove: fdb.Facets) !void {
+    pub fn patch(self: *Changes, id: u32, add: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
         try self.db.expectMode(.raw);
         try self.db.validate(add, true);
         try self.db.validate(remove, false);
-        try self.inner.patch(&.fromId(id), add, remove);
+        try self.db.validatePayload(payload);
+        try self.inner.patch(&.fromId(id), add, remove, payload);
     }
 
-    pub fn patchKeyed(self: *Changes, key: []const u8, add: fdb.Facets, remove: fdb.Facets) !void {
+    pub fn patchKeyed(self: *Changes, key: []const u8, add: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
         try self.db.expectMode(.mapped);
         const doc: Storage.DocRef = try .fromKey(key);
         try self.db.validate(add, true);
         try self.db.validate(remove, false);
-        try self.inner.patch(&doc, add, remove);
+        try self.db.validatePayload(payload);
+        try self.inner.patch(&doc, add, remove, payload);
     }
 
     pub fn delete(self: *Changes, id: u32) !void {

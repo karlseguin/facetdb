@@ -4,6 +4,10 @@ db_path: [:0]const u8,
 hierarchy_sep: u8 = 0,
 sync: fdb.Sync = .normal,
 id_mode: fdb.IdMode = .raw,
+// What payloads are. Unlike the id mode, it isn't stored: it only decides
+// what writes check and whether queries can return payloads as JSON. So
+// json_checked only vouches for payloads written while it's set.
+payload_mode: fdb.PayloadMode = .bytes,
 
 // Facts with these name's are not indexed as a set. Their value are numeric
 // and they can be used to sort the query results

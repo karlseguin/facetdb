@@ -207,6 +207,8 @@ const ModelDoc = struct {
     // indexes into Universe.raws
     raws: [24]u8 = undefined,
     raw_len: u8 = 0,
+    // 0 for none, see payloadText (only the database tests use it)
+    payload: u32 = 0,
 
     fn add(self: *ModelDoc, u: *const Universe, raw: usize) void {
         self.raws[self.raw_len] = @intCast(raw);
@@ -956,6 +958,7 @@ const TestDb = struct {
     path: [:0]u8,
     db: *fdb.Database,
     id_mode: fdb.IdMode,
+    closed: bool = false,
 
     const config_sort_fields = sort_fields;
 
@@ -972,22 +975,35 @@ const TestDb = struct {
     }
 
     fn open(path: [:0]const u8, id_mode: fdb.IdMode) !*fdb.Database {
-        return fdb.Database.init(std.testing.io, testing.allocator, .{
+        return fdb.Database.init(testing.io, testing.allocator, .{
             .db_path = path,
             .hierarchy_sep = sep,
             .sort_fields = &sort_fields,
             .isolated = &isolated,
             .id_mode = id_mode,
+            .payload_mode = .json_checked,
         });
     }
 
     fn reopen(self: *TestDb) !void {
+        self.close();
+        self.set(try open(self.path, self.id_mode));
+    }
+
+    // A test that reopens it another way closes it, then sets the new one:
+    // if that fails, deinit mustn't close it again.
+    fn close(self: *TestDb) void {
         self.db.deinit();
-        self.db = try open(self.path, self.id_mode);
+        self.closed = true;
+    }
+
+    fn set(self: *TestDb, db: *fdb.Database) void {
+        self.db = db;
+        self.closed = false;
     }
 
     fn deinit(self: *TestDb) void {
-        self.db.deinit();
+        if (self.closed == false) self.db.deinit();
         testing.allocator.free(self.path);
         self.tmp.cleanup();
     }
@@ -999,7 +1015,7 @@ const TestDb = struct {
             const colon = std.mem.indexOfScalar(u8, facet, ':').?;
             f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
         }
-        try self.db.insertDocument(id, .{ .len = @intCast(facets.len), .ptr = &list });
+        try self.db.insertDocument(id, .{ .len = @intCast(facets.len), .ptr = &list }, null);
     }
 
     // insert, in the mapped id mode
@@ -1009,16 +1025,34 @@ const TestDb = struct {
             const colon = std.mem.indexOfScalar(u8, facet, ':').?;
             f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
         }
-        try self.db.insertKeyed(key, .{ .len = @intCast(facets.len), .ptr = &list });
+        try self.db.insertKeyed(key, .{ .len = @intCast(facets.len), .ptr = &list }, null);
     }
 };
 
+// A model document's payload: JSON, sometimes big enough to span SQLite
+// pages.
+fn payloadText(buf: *[payload_buf_len]u8, n: u32) ?[]const u8 {
+    if (n == 0) {
+        return null;
+    }
+    const pad: usize = if (n % 10 == 0) 3000 + n % 1000 else n % 7;
+    return std.fmt.bufPrint(buf, "{{\"p\":{d},\"s\":\"{s}\"}}", .{ n, padding[0..pad] }) catch unreachable;
+}
+
+const padding: [4000]u8 = @splat('x');
+
+const payload_buf_len = 4096;
+
+fn randomPayload(src: Source) u32 {
+    return if (src.chance(70)) 1 + src.below(100_000) else 0;
+}
+
 // What a model slot's document is queued as, in either id mode.
-fn queueInsert(db: *fdb.Database, slot: usize, facets: fdb.Facets) !void {
+fn queueInsert(db: *fdb.Database, slot: usize, facets: fdb.Facets, payload: ?[]const u8) !void {
     var buf: [64]u8 = undefined;
     return switch (db.idMode()) {
-        .raw => db.insertDocument(docId(slot), facets),
-        .mapped => db.insertKeyed(docKey(&buf, slot), facets),
+        .raw => db.insertDocument(docId(slot), facets, payload),
+        .mapped => db.insertKeyed(docKey(&buf, slot), facets, payload),
     };
 }
 
@@ -1030,11 +1064,11 @@ fn queueDelete(db: *fdb.Database, slot: usize) !void {
     };
 }
 
-fn queuePatch(db: *fdb.Database, slot: usize, add: fdb.Facets, remove: fdb.Facets) !void {
+fn queuePatch(db: *fdb.Database, slot: usize, add: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
     var buf: [64]u8 = undefined;
     return switch (db.idMode()) {
-        .raw => db.patchDocument(docId(slot), add, remove),
-        .mapped => db.patchKeyed(docKey(&buf, slot), add, remove),
+        .raw => db.patchDocument(docId(slot), add, remove, payload),
+        .mapped => db.patchKeyed(docKey(&buf, slot), add, remove, payload),
     };
 }
 
@@ -1101,7 +1135,10 @@ fn insertModelDoc(db: *fdb.Database, src: Source, u: *const Universe, slot: usiz
             try facets.append(arena.allocator(), toFacet(name, text));
         }
     }
-    try queueInsert(db, slot, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
+    var payload_buf: [payload_buf_len]u8 = undefined;
+    // an empty payload is none, like null
+    const payload = payloadText(&payload_buf, doc.payload) orelse if (src.chance(50)) @as(?[]const u8, "") else null;
+    try queueInsert(db, slot, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr }, payload);
 }
 
 // Applies a random patch to the model's document and queues it.
@@ -1153,11 +1190,24 @@ fn randomPatch(db: *fdb.Database, src: Source, u: *const Universe, doc: *ModelDo
         }
     }
 
+    // kept, set or removed
+    var payload_buf: [payload_buf_len]u8 = undefined;
+    var payload: ?[]const u8 = null;
+    const kind = src.below(100);
+    if (kind < 25) {
+        doc.payload = randomPayload(src);
+        payload = payloadText(&payload_buf, doc.payload) orelse "";
+    } else if (kind < 35) {
+        doc.payload = 0;
+        payload = "";
+    }
+
     doc.exists = doc.raw_len != 0;
     for (doc.values) |v| {
         doc.exists = doc.exists or Sorted.isMissing(v) == false;
     }
     if (doc.exists == false) {
+        // its payload goes with it
         doc.* = .{};
     }
 
@@ -1166,6 +1216,7 @@ fn randomPatch(db: *fdb.Database, src: Source, u: *const Universe, doc: *ModelDo
         slot,
         .{ .len = @intCast(adds.items.len), .ptr = adds.items.ptr },
         .{ .len = @intCast(removes.items.len), .ptr = removes.items.ptr },
+        payload,
     );
 }
 
@@ -1200,12 +1251,14 @@ fn runDatabaseModel(id_mode: fdb.IdMode) !void {
     var buf: [doc_slots]Change = undefined;
     for (0..40) |step| {
         for (randomChanges(src, &u, &model, &buf)) |change| {
-            if (change.now) |*doc| {
+            var now = change.now;
+            if (now) |*doc| {
+                doc.payload = randomPayload(src);
                 try insertModelDoc(t.db, src, &u, change.slot, doc);
             } else {
                 try queueDelete(t.db, change.slot);
             }
-            model.docs[change.slot] = change.now orelse .{};
+            model.docs[change.slot] = now orelse .{};
         }
 
         // patches, on documents that may have just been changed
@@ -1231,6 +1284,7 @@ fn runDatabaseModel(id_mode: fdb.IdMode) !void {
             .mapped => try mappedIds(snapshot, &t.db.builder.state, &model),
         };
         try verify(snapshot, &model, &u, &ids);
+        try checkPayloads(t.db, &model, &ids);
         try expectNoLostSlots(snapshot, &t.db.builder.state);
         if (id_mode == .mapped) {
             // ids are reused: never more than there have been documents at once
@@ -1248,6 +1302,82 @@ fn runDatabaseModel(id_mode: fdb.IdMode) !void {
             var result = try t.db.query(testing.allocator, q);
             defer result.deinit();
             try checkQuery(q, &result, &model, &u, &ids);
+        }
+    }
+}
+
+// Every document's payload is the model's, as structs and as JSON, which
+// has everything the structs do.
+fn checkPayloads(db: *fdb.Database, model: *const Model, ids: *const Ids) !void {
+    var slots: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    defer slots.deinit(testing.allocator);
+    for (ids, model.docs, 0..) |id, doc, slot| {
+        if (doc.exists) try slots.put(testing.allocator, id, slot);
+    }
+
+    for ([_]Query.Results{ .payloads, .ids }) |results| {
+        var result = try db.query(testing.allocator, .{
+            .limit = doc_slots,
+            .results = results,
+            .format = .json,
+            .facets = &.{ .{ .name = "store" }, .{ .name = "cat", .order = .count, .limit = 3 } },
+        });
+        defer result.deinit();
+        try testing.expectEqual(model.count(), result.docs.len);
+
+        var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_instance.deinit();
+        const arena = arena_instance.allocator();
+
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.json, .{});
+        const object = parsed.object;
+        try testing.expectEqual(@as(i64, result.total), object.get("total").?.integer);
+        try testing.expectEqual(@as(i64, @intCast(result.generation)), object.get("generation").?.integer);
+        try testing.expectEqual(result.partial, object.get("partial").?.bool);
+        const json_results = object.get("results").?.array.items;
+        try testing.expectEqual(result.docs.len, json_results.len);
+
+        for (result.docs, 0..) |doc, i| {
+            const slot = slots.get(doc).?;
+            switch (results) {
+                .payloads => {
+                    var buf: [payload_buf_len]u8 = undefined;
+                    const want = payloadText(&buf, model.docs[slot].payload);
+                    const got = result.payloads[i];
+                    if (want) |w| {
+                        try testing.expectEqual(w, got.?);
+                        const p = json_results[i].object;
+                        try testing.expectEqual(@as(i64, model.docs[slot].payload), p.get("p").?.integer);
+                    } else {
+                        try testing.expectEqual(null, got);
+                        try testing.expectEqual(true, json_results[i] == .null);
+                    }
+                },
+                .ids => switch (db.idMode()) {
+                    .raw => try testing.expectEqual(@as(i64, doc), json_results[i].integer),
+                    .mapped => {
+                        // keys aren't all UTF-8, so compare what JSON makes of them
+                        var key: std.ArrayList(u8) = .empty;
+                        try @import("json.zig").writeString(arena, &key, result.keys[i]);
+                        const decoded = try std.json.parseFromSliceLeaky([]const u8, arena, key.items, .{});
+                        try testing.expectEqual(decoded, json_results[i].string);
+                    },
+                },
+            }
+        }
+
+        const facets = object.get("facets").?.array.items;
+        try testing.expectEqual(result.facets.len, facets.len);
+        for (result.facets, facets) |panel, f| {
+            try testing.expectEqual(panel.name, f.object.get("name").?.string);
+            try testing.expectEqual(panel.parent, f.object.get("parent").?.string);
+            const values = f.object.get("values").?.array.items;
+            try testing.expectEqual(panel.values.len, values.len);
+            for (panel.values, values) |want, got| {
+                try testing.expectEqual(want.value, got.object.get("value").?.string);
+                try testing.expectEqual(@as(i64, want.count), got.object.get("count").?.integer);
+                try testing.expectEqual(want.has_children, got.object.get("has_children").?.bool);
+            }
         }
     }
 }
@@ -1401,7 +1531,7 @@ fn patch(db: *fdb.Database, id: u32, p: TestPatch) !void {
         const colon = std.mem.indexOfScalar(u8, facet, ':').?;
         f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
     }
-    try db.patchDocument(id, .{ .len = @intCast(p.add.len), .ptr = &add }, .{ .len = @intCast(p.remove.len), .ptr = &remove });
+    try db.patchDocument(id, .{ .len = @intCast(p.add.len), .ptr = &add }, .{ .len = @intCast(p.remove.len), .ptr = &remove }, null);
 }
 
 // the values a document has for a facet
@@ -1534,7 +1664,7 @@ test "database: mapped ids" {
     try testing.expectEqual(3, t.db.current.get().doc_len);
 
     // a key isn't a prefix of a longer one
-    try t.db.patchKeyed("tea-1", .{ .len = 1, .ptr = &.{toFacet("price", "1")} }, .{ .len = 0, .ptr = &.{} });
+    try t.db.patchKeyed("tea-1", .{ .len = 1, .ptr = &.{toFacet("price", "1")} }, .{ .len = 0, .ptr = &.{} }, null);
     try t.db.update();
     try expectKeys(t.db, .{ .limit = 10, .sort = .{ .field = "price" } }, &.{ "tea-1", "tea-10", "coffee" });
 
@@ -1586,9 +1716,9 @@ test "database: mapped ids" {
     try testing.expectError(error.WrongIdMode, t.db.deleteDocument(1));
 
     // the mode is the database's
-    t.db.deinit();
+    t.close();
     try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .raw));
-    t.db = try TestDb.open(t.path, .mapped);
+    t.set(try TestDb.open(t.path, .mapped));
 }
 
 test "schema: isolated patterns" {
@@ -1679,12 +1809,12 @@ test "database: isolated facets" {
     try testing.expectEqual(8, snapshot.forward.postings);
 
     // the config can change: they're counted after a reopen without it
-    t.db.deinit();
-    t.db = try fdb.Database.init(std.testing.io, testing.allocator, .{
+    t.close();
+    t.set(try fdb.Database.init(testing.io, testing.allocator, .{
         .db_path = t.path,
         .hierarchy_sep = sep,
         .sort_fields = &sort_fields,
-    });
+    }));
     snapshot = t.db.current.get();
     try testing.expectEqual(2 + 5, snapshot.forward.get(1).len);
     {
@@ -1708,7 +1838,7 @@ test "database: invalid isolated patterns" {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path}, 0);
     defer testing.allocator.free(path);
     for ([_][]const u8{ "", "a*b", "**" }) |pattern| {
-        try testing.expectError(error.InvalidIsolatedPattern, fdb.Database.init(std.testing.io, testing.allocator, .{
+        try testing.expectError(error.InvalidIsolatedPattern, fdb.Database.init(testing.io, testing.allocator, .{
             .db_path = path,
             .isolated = &.{ "ok", pattern },
         }));
@@ -1729,9 +1859,9 @@ test "database: raw ids" {
         try testing.expectEqual(0, result.keys.len);
     }
 
-    t.db.deinit();
+    t.close();
     try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .mapped));
-    t.db = try TestDb.open(t.path, .raw);
+    t.set(try TestDb.open(t.path, .raw));
 }
 
 fn facetList(list: []const fdb.Facet) fdb.Facets {
@@ -1749,16 +1879,16 @@ test "database: changes" {
         var changes = db.changes();
         defer changes.deinit();
         // in the order they're added, several to the same document
-        try changes.insert(1, facetList(&us));
-        try changes.patch(1, facetList(&ca), facetList(&us));
-        try changes.insert(2, facetList(&us));
+        try changes.insert(1, facetList(&us), null);
+        try changes.patch(1, facetList(&ca), facetList(&us), null);
+        try changes.insert(2, facetList(&us), null);
         try changes.delete(2);
-        try changes.insert(3, facetList(&us));
+        try changes.insert(3, facetList(&us), null);
 
         // a change that fails validation isn't added, the others stay
         const bad = [_]fdb.Facet{toFacet("price", "cheap")};
-        try testing.expectError(error.InvalidSortValue, changes.insert(4, facetList(&bad)));
-        try testing.expectError(error.WrongIdMode, changes.insertKeyed("a", facetList(&us)));
+        try testing.expectError(error.InvalidSortValue, changes.insert(4, facetList(&bad), null));
+        try testing.expectError(error.WrongIdMode, changes.insertKeyed("a", facetList(&us), null));
         try testing.expectEqual(5, changes.len());
 
         // nothing is queued until commit
@@ -1785,7 +1915,7 @@ test "database: changes" {
     {
         // what isn't committed is discarded, and survives nothing
         var changes = db.changes();
-        try changes.insert(9, facetList(&us));
+        try changes.insert(9, facetList(&us), null);
         changes.deinit();
         try t.reopen();
         try t.db.update();
@@ -1796,8 +1926,8 @@ test "database: changes" {
         // what's committed survives a restart, before the update
         var changes = t.db.changes();
         defer changes.deinit();
-        try changes.insert(10, facetList(&us));
-        try changes.insert(11, facetList(&ca));
+        try changes.insert(10, facetList(&us), null);
+        try changes.insert(11, facetList(&ca), null);
         try changes.commit();
     }
     try t.reopen();
@@ -1815,12 +1945,12 @@ test "database: changes, mapped ids" {
     const ca = [_]fdb.Facet{toFacet("store", "ca")};
     var changes = db.changes();
     defer changes.deinit();
-    try changes.insertKeyed("a", facetList(&us));
-    try changes.insertKeyed("ab", facetList(&us));
-    try changes.patchKeyed("a", facetList(&ca), facetList(&us));
+    try changes.insertKeyed("a", facetList(&us), null);
+    try changes.insertKeyed("ab", facetList(&us), null);
+    try changes.patchKeyed("a", facetList(&ca), facetList(&us), null);
     try changes.deleteKeyed("ab");
-    try testing.expectError(error.WrongIdMode, changes.insert(1, facetList(&us)));
-    try testing.expectError(error.InvalidKey, changes.insertKeyed("", facetList(&us)));
+    try testing.expectError(error.WrongIdMode, changes.insert(1, facetList(&us), null));
+    try testing.expectError(error.InvalidKey, changes.insertKeyed("", facetList(&us), null));
     try changes.commit();
     try db.update();
     try expectKeys(db, .{ .limit = 10, .clauses = &.{.{ .name = "store", .values = &.{"ca"} }} }, &.{"a"});
@@ -1852,8 +1982,8 @@ test "database: changes are applied by the same update" {
             var changes = self.db.changes();
             defer changes.deinit();
             for (0..pairs) |i| {
-                try changes.insert(@intCast(2 * i), facetList(&us));
-                try changes.insert(@intCast(2 * i + 1), facetList(&us));
+                try changes.insert(@intCast(2 * i), facetList(&us), null);
+                try changes.insert(@intCast(2 * i + 1), facetList(&us), null);
                 try changes.commit();
             }
         }
@@ -1879,13 +2009,276 @@ test "database: changes are applied by the same update" {
     try testing.expectEqual(true, updates > 10);
 }
 
+// Payloads are read in their own transaction, from pooled connections,
+// while updates write them.
+test "database: payloads read while updating" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const db = t.db;
+
+    const docs = 50;
+    // Every update sets each document's payload to the same generation
+    // number, so the payloads of one result are all equal.
+    const setAll = struct {
+        fn f(d: *fdb.Database, g: usize) !void {
+            const store = [_]fdb.Facet{toFacet("store", "us")};
+            var changes = d.changes();
+            defer changes.deinit();
+            var buf: [32]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&buf, "{{\"g\":{d}}}", .{g});
+            for (0..docs) |id| {
+                try changes.insert(@intCast(id), facetList(&store), payload);
+            }
+            try changes.commit();
+            try d.update();
+        }
+    }.f;
+    try setAll(db, 0);
+
+    const Querier = struct {
+        db: *fdb.Database,
+        stop: *std.atomic.Value(bool),
+        queries: std.atomic.Value(usize) = .init(0),
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            self.loop() catch {
+                self.failed = true;
+            };
+        }
+
+        fn loop(self: *@This()) !void {
+            while (self.stop.load(.acquire) == false) : (_ = self.queries.fetchAdd(1, .monotonic)) {
+                var result = try self.db.query(testing.allocator, .{ .limit = docs, .results = .payloads });
+                defer result.deinit();
+                try testing.expectEqual(docs, result.payloads.len);
+                for (result.payloads) |payload| {
+                    try testing.expectEqual(result.payloads[0].?, payload.?);
+                }
+            }
+        }
+    };
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var queriers: [4]Querier = @splat(.{ .db = db, .stop = &stop });
+    var threads: [queriers.len]std.Thread = undefined;
+    for (&threads, &queriers) |*thread, *q| {
+        thread.* = try std.Thread.spawn(.{}, Querier.run, .{q});
+    }
+
+    var g: usize = 1;
+    while (true) : (g += 1) {
+        setAll(db, g) catch |err| {
+            stop.store(true, .release);
+            for (threads) |thread| thread.join();
+            return err;
+        };
+        if (g < 50) continue;
+        for (&queriers) |*q| {
+            if (q.queries.load(.monotonic) < 100 and q.failed == false) break;
+        } else break;
+    }
+    stop.store(true, .release);
+    for (threads) |thread| thread.join();
+    for (queriers) |q| {
+        try testing.expectEqual(false, q.failed);
+    }
+}
+
+// More queries reading payloads at once than the pool has connections: they
+// wait for one, rather than fail or open more.
+test "database: more concurrent payload queries than connections" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const us = [_]fdb.Facet{toFacet("store", "us")};
+    for (0..20) |id| {
+        try t.db.insertDocument(@intCast(id), facetList(&us), "[1]");
+    }
+    try t.db.update();
+
+    const Querier = struct {
+        db: *fdb.Database,
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            self.loop() catch {
+                self.failed = true;
+            };
+        }
+
+        fn loop(self: *@This()) !void {
+            for (0..30) |_| {
+                var result = try self.db.query(testing.allocator, .{ .limit = 20, .results = .payloads });
+                defer result.deinit();
+                for (result.payloads) |payload| try testing.expectEqual("[1]", payload.?);
+            }
+        }
+    };
+    var queriers: [48]Querier = @splat(.{ .db = t.db });
+    var threads: [queriers.len]std.Thread = undefined;
+    for (&threads, &queriers) |*thread, *q| {
+        thread.* = try std.Thread.spawn(.{}, Querier.run, .{q});
+    }
+    for (threads) |thread| thread.join();
+    for (queriers) |q| try testing.expectEqual(false, q.failed);
+    try testing.expectEqual(true, t.db.storage.store.pool.items.len <= 32);
+}
+
+// A page of payloads is refused before it's all read.
+test "database: payloads past the result limit" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const us = [_]fdb.Facet{toFacet("store", "us")};
+    try t.db.insertDocument(1, facetList(&us), "[1,2,3]");
+    try t.db.insertDocument(2, facetList(&us), "[4,5,6]");
+    try t.db.update();
+
+    const Storage = @import("Storage.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const k1 = Storage.payloadKey(1);
+    const k2 = Storage.payloadKey(2);
+    var out: [2]?[]const u8 = undefined;
+    const store = t.db.storage.store;
+    try store.getPayloads(&.{ &k1, &k2 }, arena.allocator(), &out, 14);
+    try testing.expectEqual("[4,5,6]", out[1].?);
+    try testing.expectError(error.ResultTooLarge, store.getPayloads(&.{ &k1, &k2 }, arena.allocator(), &out, 13));
+}
+
+test "database: payload errors" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const us = [_]fdb.Facet{toFacet("store", "us")};
+
+    // json_checked
+    try testing.expectError(error.InvalidJson, t.db.insertDocument(1, facetList(&us), "{nope"));
+    try testing.expectError(error.InvalidJson, t.db.patchDocument(1, facetList(&us), facetList(&.{}), "1 2"));
+    var changes = t.db.changes();
+    defer changes.deinit();
+    try testing.expectError(error.InvalidJson, changes.insert(1, facetList(&us), "[1,"));
+    try testing.expectEqual(0, changes.len());
+
+    const big = try testing.allocator.alloc(u8, fdb.max_payload_len + 1);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    try testing.expectError(error.PayloadTooLong, t.db.insertDocument(1, facetList(&us), big));
+
+    // empty is none, and valid whatever the mode
+    try t.db.insertDocument(1, facetList(&us), "");
+    try t.db.insertDocument(2, facetList(&us), "[1, 2]");
+    try t.db.update();
+    {
+        var result = try t.db.query(testing.allocator, .{ .limit = 10, .results = .payloads, .format = .json });
+        defer result.deinit();
+        try testing.expectEqual("{\"total\":2,\"generation\":1,\"partial\":false,\"text_ignored\":false,\"results\":[null,[1, 2]],\"facets\":[]}", result.json);
+    }
+
+    // bytes can't be put in JSON
+    t.close();
+    t.set(try fdb.Database.init(testing.io, testing.allocator, .{ .db_path = t.path, .hierarchy_sep = sep, .sort_fields = &sort_fields, .isolated = &isolated }));
+    try t.db.insertDocument(3, facetList(&us), "{nope");
+    try testing.expectError(error.PayloadsNotJson, t.db.query(testing.allocator, .{ .limit = 10, .results = .payloads, .format = .json }));
+    var ids = try t.db.query(testing.allocator, .{ .limit = 10, .format = .json });
+    defer ids.deinit();
+    try testing.expectEqual("{\"total\":2,\"generation\":1,\"partial\":false,\"text_ignored\":false,\"results\":[1,2],\"facets\":[]}", ids.json);
+}
+
+// Closing a database closes every connection: queries' pooled ones too. A
+// leaked one keeps its file open, so the lowest free fd would climb.
+test "database: closing releases every connection" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const us = [_]fdb.Facet{toFacet("store", "us")};
+    try t.db.insertDocument(1, facetList(&us), "1");
+    try t.db.update();
+
+    const lowestFd = struct {
+        fn f() !c_int {
+            const fd = std.c.open("/dev/null", .{});
+            if (fd < 0) return error.Open;
+            _ = std.c.close(fd);
+            return fd;
+        }
+    }.f;
+
+    for (0..3) |round| {
+        // the first round opens the pool's first connection
+        const before = try lowestFd();
+        t.close();
+        t.set(try TestDb.open(t.path, .raw));
+        var result = try t.db.query(testing.allocator, .{ .limit = 1, .results = .payloads });
+        defer result.deinit();
+        try testing.expectEqual("1", result.payloads[0].?);
+        if (round != 0) {
+            try testing.expectEqual(before, try lowestFd());
+        }
+    }
+    // Pooled connections open the file SQLite resolved, not a relative path
+    // that a chdir would change.
+    try testing.expectEqual(true, std.fs.path.isAbsolute(t.db.storage.store.path));
+}
+
+// A version 1 database's pending changes are converted when it's opened, but
+// not before it's known to be one we can open: an older version can still
+// open one we refuse.
+test "database: format 1 with pending changes" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    t.close();
+
+    const Sqlite = @import("Sqlite.zig");
+    // version 1: replace, then its FacetKeys. patch, the u32 length of the
+    // removes, the removes, then the adds.
+    const changes = [_]struct { u32, []const u8 }{
+        .{ 1, "\x01" ++ "\x08\x00store\x00us" ++ "\x09\x00color\x00r\xffd" },
+        .{ 2, "\x01" ++ "\x08\x00store\x00us" },
+        .{ 2, "\x02" ++ "\x0a\x00\x00\x00" ++ "\x08\x00store\x00us" ++ "\x08\x00store\x00ca" },
+        .{ 3, "\x01" ++ "\x08\x00store\x00us" },
+        .{ 3, "\x00" },
+    };
+    {
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
+        defer store.close();
+        try store.put(.meta, "v", &.{1});
+        for (changes, 0..) |change, seq| {
+            var key: [12]u8 = undefined;
+            std.mem.writeInt(u32, key[0..4], change[0], .big);
+            std.mem.writeInt(u64, key[4..12], seq, .big);
+            try store.put(.pending_a, &key, change[1]);
+        }
+    }
+
+    try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .mapped));
+    {
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
+        defer store.close();
+        var reader = try store.reader();
+        defer reader.deinit();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        _ = try reader.get(.meta, "v", testing.allocator, &buf);
+        try testing.expectEqual(1, buf.items[0]);
+    }
+
+    t.set(try TestDb.open(t.path, .raw));
+    try t.db.update();
+    try expectFacet(t.db, 1, "store", &.{"us"});
+    try expectFacet(t.db, 1, "color", &.{"r\xffd"});
+    try expectFacet(t.db, 2, "store", &.{"ca"});
+    try expectMissing(t.db, 3);
+
+    // and it stays converted
+    try t.reopen();
+    try expectFacet(t.db, 2, "store", &.{"ca"});
+}
+
 // What a database is opened on has to be one: not a directory (where an
 // older version kept its files), not something else's SQLite file, and not a
 // newer format.
 test "database: format" {
     var t: TestDb = try .init();
     defer t.deinit();
-    t.db.deinit();
+    t.close();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1897,25 +2290,25 @@ test "database: format" {
     const other = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/other.db", .{base}, 0);
     defer testing.allocator.free(other);
     {
-        const store = try Sqlite.open(std.testing.io, testing.allocator, other, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, other, .normal);
         defer store.close();
         try store.put(.meta, "something", "else");
     }
     try testing.expectError(error.UnsupportedFormat, TestDb.open(other, .raw));
 
     {
-        const store = try Sqlite.open(std.testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
         defer store.close();
         try store.put(.meta, "v", &.{99});
     }
     try testing.expectError(error.UnsupportedFormat, TestDb.open(t.path, .raw));
 
     {
-        const store = try Sqlite.open(std.testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
         defer store.close();
         try store.put(.meta, "v", &.{1});
     }
-    t.db = try TestDb.open(t.path, .raw);
+    t.set(try TestDb.open(t.path, .raw));
 }
 
 // An update that failed after swapping the queues leaves changes in the one
@@ -1923,15 +2316,16 @@ test "database: format" {
 test "database: an interrupted update is finished" {
     var t: TestDb = try .init();
     defer t.deinit();
-    t.db.deinit();
+    t.close();
 
     {
         // With pending_state 0, pending_b is the one being upgraded. A change
-        // is the big-endian id + sequence => replace, then its FacetKeys.
+        // is the big-endian id + sequence => replace, no payload, then its
+        // FacetKeys.
         const Sqlite = @import("Sqlite.zig");
-        const store = try Sqlite.open(std.testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
         defer store.close();
-        const value = [_]u8{1} ++ [_]u8{ 8, 0 } ++ "store\x00us".*;
+        const value = [_]u8{ 1, 0 } ++ [_]u8{ 8, 0 } ++ "store\x00us".*;
         for ([_]u32{ 1, 2 }, 0..) |id, seq| {
             var key: [12]u8 = undefined;
             std.mem.writeInt(u32, key[0..4], id, .big);
@@ -1940,7 +2334,7 @@ test "database: an interrupted update is finished" {
         }
     }
 
-    t.db = try TestDb.open(t.path, .raw);
+    t.set(try TestDb.open(t.path, .raw));
     try t.db.update();
     try expectFacet(t.db, 1, "store", &.{"us"});
     try expectFacet(t.db, 2, "store", &.{"us"});
@@ -1960,6 +2354,7 @@ const TextDb = struct {
     tmp: std.testing.TmpDir,
     path: [:0]u8,
     db: *fdb.Database,
+    closed: bool = false,
 
     fn init() !TextDb {
         var tmp = std.testing.tmpDir(.{});
@@ -1970,7 +2365,7 @@ const TextDb = struct {
     }
 
     fn open(path: [:0]const u8) !*fdb.Database {
-        return fdb.Database.init(std.testing.io, testing.allocator, .{
+        return fdb.Database.init(testing.io, testing.allocator, .{
             .db_path = path,
             .hierarchy_sep = sep,
             .sort_fields = &.{"price"},
@@ -1981,12 +2376,24 @@ const TextDb = struct {
     }
 
     fn reopen(self: *TextDb) !void {
+        self.close();
+        self.set(try open(self.path));
+    }
+
+    // A test that reopens it another way closes it, then sets the new one:
+    // if that fails, deinit mustn't close it again.
+    fn close(self: *TextDb) void {
         self.db.deinit();
-        self.db = try open(self.path);
+        self.closed = true;
+    }
+
+    fn set(self: *TextDb, db: *fdb.Database) void {
+        self.db = db;
+        self.closed = false;
     }
 
     fn deinit(self: *TextDb) void {
-        self.db.deinit();
+        if (self.closed == false) self.db.deinit();
         testing.allocator.free(self.path);
         self.tmp.cleanup();
     }
@@ -1998,7 +2405,7 @@ const TextDb = struct {
             const colon = std.mem.indexOfScalar(u8, facet, ':').?;
             f.* = toFacet(facet[0..colon], facet[colon + 1 ..]);
         }
-        try self.db.insertDocument(id, .{ .len = @intCast(facets.len), .ptr = &list });
+        try self.db.insertDocument(id, .{ .len = @intCast(facets.len), .ptr = &list }, null);
     }
 
     fn search(self: *TextDb, text: []const u8) !Query.Result {
@@ -2250,8 +2657,8 @@ test "text: a facet with the empty name from before can be removed" {
     try t.db.update();
 
     // with text fields, it can't be added, but it can be removed
-    t.db.deinit();
-    t.db = try fdb.Database.init(std.testing.io, testing.allocator, .{ .db_path = t.path, .hierarchy_sep = sep, .text_fields = &.{"title"} });
+    t.close();
+    t.set(try fdb.Database.init(testing.io, testing.allocator, .{ .db_path = t.path, .hierarchy_sep = sep, .text_fields = &.{"title"} }));
     try testing.expectError(error.InvalidFacetName, patch(t.db, 1, .{ .add = &.{":y"} }));
     try patch(t.db, 1, .{ .remove = &.{":"} });
     try t.db.update();
@@ -2279,7 +2686,7 @@ test "text: a config with only text fields is freed" {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path}, 0);
     defer testing.allocator.free(path);
     // nothing else allocates the config's arena first
-    const db = try fdb.Database.init(std.testing.io, testing.allocator, .{ .db_path = path, .text_fields = &.{"title"} });
+    const db = try fdb.Database.init(testing.io, testing.allocator, .{ .db_path = path, .text_fields = &.{"title"} });
     db.deinit();
 }
 
@@ -2302,7 +2709,7 @@ test "text: invalid" {
     var many: [fts.max_fields + 1][]const u8 = undefined;
     var names: [many.len][8]u8 = undefined;
     for (&many, &names, 0..) |*m, *n, i| m.* = try std.fmt.bufPrint(n, "t{d}", .{i});
-    try testing.expectError(error.TooManyTextFields, fdb.Database.init(std.testing.io, testing.allocator, .{
+    try testing.expectError(error.TooManyTextFields, fdb.Database.init(testing.io, testing.allocator, .{
         .db_path = t.path,
         .hierarchy_sep = sep,
         .text_fields = &many,
@@ -2322,11 +2729,11 @@ test "text: invalid" {
         .{ .db_path = t.path, .text_categories = &.{"category"} },
         .{ .db_path = t.path, .text_attributes = &.{"diet"} },
     }) |config| {
-        try testing.expectError(error.InvalidTextFields, fdb.Database.init(std.testing.io, testing.allocator, config));
+        try testing.expectError(error.InvalidTextFields, fdb.Database.init(testing.io, testing.allocator, config));
     }
 
     // trigrams can't be split by the hierarchy separator
-    try testing.expectError(error.InvalidHierarchySep, fdb.Database.init(std.testing.io, testing.allocator, .{
+    try testing.expectError(error.InvalidHierarchySep, fdb.Database.init(testing.io, testing.allocator, .{
         .db_path = t.path,
         .hierarchy_sep = 'a',
         .text_fields = &.{"title"},
@@ -2630,7 +3037,7 @@ fn expectEqualStringLists(expected: []const []const u8, actual: []const []const 
         for (actual) |a| std.debug.print("  {s}\n", .{a});
     }
     try testing.expectEqual(expected.len, actual.len);
-    for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
+    for (expected, actual) |e, a| try testing.expectEqual(e, a);
 }
 
 test "text: random updates and reloads against a model" {

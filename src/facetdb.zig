@@ -32,6 +32,31 @@ pub const IdMode = enum(u8) {
 
 pub const max_key_len = 512;
 
+// What a document's payload is: bytes stored with it and returned by queries
+// (Query.results = .payloads).
+pub const PayloadMode = enum(u8) {
+    // Anything
+    bytes = 0,
+    // JSON, which the caller guarantees: it's not checked. Queries can
+    // return payloads as JSON (Query.format = .json).
+    json = 1,
+    // JSON, checked when it's queued (error.InvalidJson). Only what's
+    // written in this mode: the mode isn't stored, so a payload written
+    // before, in another one, is returned as it is.
+    json_checked = 2,
+
+    pub fn isJson(self: PayloadMode) bool {
+        return self != .bytes;
+    }
+};
+
+pub const max_payload_len = 16 * 1024 * 1024;
+
+// The most bytes of payloads in a result, and the longest Result.json
+// (error.ResultTooLarge). Not 4GB: bindings often measure bytes with a C int
+// (Go's C.GoBytes does).
+pub const max_result_len = std.math.maxInt(i32);
+
 pub const Facets = extern struct {
     len: u32,
     ptr: [*]const Facet,
@@ -41,5 +66,6 @@ test {
     _ = @import("testing.zig");
     _ = @import("Set.zig");
     _ = @import("text.zig");
+    _ = @import("json.zig");
     _ = @import("tests.zig");
 }

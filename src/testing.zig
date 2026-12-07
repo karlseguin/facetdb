@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const io = std.testing.io;
 pub const allocator = std.testing.allocator;
 pub const expectError = std.testing.expectError;
 pub const expectEqualSlices = std.testing.expectEqualSlices;

@@ -46,6 +46,26 @@ enum {
 
 #define FACETDB_MAX_KEY_LEN 512
 
+// What a document's payload is: bytes stored with it, which queries can
+// return (FACETDB_RESULTS_PAYLOADS). Not stored: it only decides what writes
+// check and whether queries can put payloads in JSON.
+enum {
+	FACETDB_PAYLOAD_BYTES = 0,
+	// JSON, which the caller guarantees (it isn't checked). Queries can
+	// return payloads in JSON (FACETDB_FORMAT_JSON).
+	FACETDB_PAYLOAD_JSON = 1,
+	// JSON, checked when a change is queued (InvalidJson). Only what's
+	// written in this mode: a payload written before, in another one, is
+	// returned as it is.
+	FACETDB_PAYLOAD_JSON_CHECKED = 2,
+};
+
+// A longer payload is PayloadTooLong
+#define FACETDB_MAX_PAYLOAD_LEN (16 * 1024 * 1024)
+// The most bytes of payloads in a result, and the longest facetdb_result.json
+// (ResultTooLarge): a page of big payloads can be more.
+#define FACETDB_MAX_RESULT_LEN 2147483647
+
 // How durable a queued change is.
 enum {
 	// Survives the process crashing. If the OS crashes (or the power fails),
@@ -94,6 +114,7 @@ typedef struct {
 	uint32_t text_attributes_len;
 	uint8_t id_mode; // FACETDB_ID_*
 	uint8_t sync;    // FACETDB_SYNC_*
+	uint8_t payload_mode; // FACETDB_PAYLOAD_*
 } facetdb_config;
 
 // Values within a clause are OR'd, clauses are AND'd.
@@ -119,6 +140,30 @@ typedef struct {
 	uint8_t disjunctive; // count as if the query had no clause for this facet
 } facetdb_facet_request;
 
+// What identifies each document of a result.
+enum {
+	// facetdb_result.docs (FACETDB_ID_RAW) or keys (FACETDB_ID_MAPPED)
+	FACETDB_RESULTS_IDS = 0,
+	// facetdb_result.payloads too
+	FACETDB_RESULTS_PAYLOADS = 1,
+};
+
+enum {
+	FACETDB_FORMAT_STRUCT = 0,
+	// facetdb_result.json too: the whole result as one JSON object, to send
+	// as is:
+	//   {"total":2,"generation":7,"partial":false,"text_ignored":false,
+	//    "results":[...],
+	//    "facets":[{"name":"category","parent":"","values":[
+	//      {"value":"tea","count":2,"has_children":true}]}]}
+	// results are the ids (numbers) or keys (strings), or the payloads as
+	// they are (null for a document without one), which needs a JSON
+	// payload_mode (PayloadsNotJson). facets are in the order of
+	// facetdb_query.facets. Invalid UTF-8 in keys and facets becomes U+FFFD.
+	// It's at most FACETDB_MAX_RESULT_LEN bytes (ResultTooLarge).
+	FACETDB_FORMAT_JSON = 1,
+};
+
 typedef struct {
 	uint32_t limit; // 0 to only get the total and facets
 	uint32_t offset;
@@ -138,6 +183,8 @@ typedef struct {
 	// without words to search for ("the") is ignored. Without
 	// config.text_fields, it's an error (NoTextFields).
 	facetdb_string text;
+	uint8_t results; // FACETDB_RESULTS_*
+	uint8_t format;  // FACETDB_FORMAT_*
 } facetdb_query;
 
 typedef struct {
@@ -167,6 +214,12 @@ typedef struct {
 	// facetdb_query.text had no words to search for ("the", "a"): it was
 	// ignored, as if there was no text
 	uint8_t text_ignored;
+	// FACETDB_RESULTS_PAYLOADS: one per doc or key, len 0 for a document
+	// without one. Payloads are read after the query: an update since
+	// `generation` can make one newer, or missing.
+	const facetdb_string *payloads;
+	uint32_t payloads_len;
+	facetdb_string json; // FACETDB_FORMAT_JSON
 	void *handle; // private
 } facetdb_result;
 
@@ -190,24 +243,29 @@ void facetdb_close(facetdb_database *db);
 
 // Queues the document, replacing what it had. Not visible until facetdb_update.
 // A document without facets is deleted. With text fields, a facet's name can't
-// be empty (InvalidFacetName).
-int facetdb_insert(facetdb_database *db, uint32_t id, const facetdb_facet *facets, uint32_t len);
+// be empty (InvalidFacetName). A NULL or empty payload means it has none.
+int facetdb_insert(facetdb_database *db, uint32_t id, const facetdb_facet *facets, uint32_t len,
+	const facetdb_string *payload);
 // Queues changes to the document's facets. It isn't visible until update.
 // Removes are applied first and an empty value removes every value of that
 // facet. Sort fields and text fields have one value, so adding one replaces the
 // old one (if there is any). If the document doesn't exist, it's created. If it
-// has no more facets, it's deleted.
+// has no more facets, it's deleted, payload included. A NULL payload keeps the
+// document's, an empty one removes it.
 int facetdb_patch(facetdb_database *db, uint32_t id,
 	const facetdb_facet *add, uint32_t add_len,
-	const facetdb_facet *remove, uint32_t remove_len);
+	const facetdb_facet *remove, uint32_t remove_len,
+	const facetdb_string *payload);
 int facetdb_delete(facetdb_database *db, uint32_t id);
 
 // facetdb_insert, facetdb_patch and facetdb_delete for FACETDB_ID_MAPPED.
 // A key is 1 to FACETDB_MAX_KEY_LEN bytes (InvalidKey, KeyTooLong).
-int facetdb_insert_key(facetdb_database *db, facetdb_string key, const facetdb_facet *facets, uint32_t len);
+int facetdb_insert_key(facetdb_database *db, facetdb_string key, const facetdb_facet *facets, uint32_t len,
+	const facetdb_string *payload);
 int facetdb_patch_key(facetdb_database *db, facetdb_string key,
 	const facetdb_facet *add, uint32_t add_len,
-	const facetdb_facet *remove, uint32_t remove_len);
+	const facetdb_facet *remove, uint32_t remove_len,
+	const facetdb_string *payload);
 int facetdb_delete_key(facetdb_database *db, facetdb_string key);
 
 // A group of changes queued atomically. Each add validates its change like the
@@ -219,16 +277,20 @@ int facetdb_changes_new(facetdb_database *db, facetdb_changes **out);
 // Discards whatever wasn't committed.
 void facetdb_changes_free(facetdb_changes *changes);
 
-int facetdb_changes_insert(facetdb_changes *changes, uint32_t id, const facetdb_facet *facets, uint32_t len);
+int facetdb_changes_insert(facetdb_changes *changes, uint32_t id, const facetdb_facet *facets, uint32_t len,
+	const facetdb_string *payload);
 int facetdb_changes_patch(facetdb_changes *changes, uint32_t id,
 	const facetdb_facet *add, uint32_t add_len,
-	const facetdb_facet *remove, uint32_t remove_len);
+	const facetdb_facet *remove, uint32_t remove_len,
+	const facetdb_string *payload);
 int facetdb_changes_delete(facetdb_changes *changes, uint32_t id);
 
-int facetdb_changes_insert_key(facetdb_changes *changes, facetdb_string key, const facetdb_facet *facets, uint32_t len);
+int facetdb_changes_insert_key(facetdb_changes *changes, facetdb_string key, const facetdb_facet *facets, uint32_t len,
+	const facetdb_string *payload);
 int facetdb_changes_patch_key(facetdb_changes *changes, facetdb_string key,
 	const facetdb_facet *add, uint32_t add_len,
-	const facetdb_facet *remove, uint32_t remove_len);
+	const facetdb_facet *remove, uint32_t remove_len,
+	const facetdb_string *payload);
 int facetdb_changes_delete_key(facetdb_changes *changes, facetdb_string key);
 
 // Queues them all in one commit (still not visible until facetdb_update).

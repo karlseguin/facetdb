@@ -17,7 +17,9 @@ const meta_id_mode_key = "i";
 const meta_format_key = "v";
 
 // Bumped whenever what's stored changes in a way older code can't read.
-const format_version: u8 = 1;
+// 2: pending changes have a payload flag (see Op). A version 1 database is
+// converted when it's opened: only its pending changes differ.
+const format_version: u8 = 2;
 
 // The pending queue is a log where several changes to the same document can be
 // queued between updates. The key is the DocRef + u64 sequence, allowing changes
@@ -56,12 +58,35 @@ pub const DocRef = struct {
     }
 };
 
-// Always the first part of a change
+// Always the first part of a change. replace and patch are followed by a
+// PayloadFlag. A payload that's set is in the pending payload table that
+// goes with the queue (payloadTable), under the same key: a pending value
+// stays small, so reading the queue never reads payloads.
 const Op = enum(u8) {
     delete = 0,
-    replace = 1, // followed by the document's FacetKeys
-    patch = 2, // followed by a little-endian u32 byte length of the removes, the removes' FacetKeys, then the adds' FacetKeys
+    // followed by the flag (none or set), then the document's FacetKeys
+    replace = 1,
+    // followed by the flag, a little-endian u32 byte length of the removes,
+    // the removes' FacetKeys, then the adds' FacetKeys
+    patch = 2,
 };
+
+const PayloadFlag = enum(u8) {
+    // replace: the document has none. patch: it keeps its own.
+    none = 0,
+    set = 1,
+    // patch only
+    remove = 2,
+};
+
+// Where the payloads of a pending queue's changes are.
+fn payloadTable(queue_table: Table) Table {
+    return switch (queue_table) {
+        .pending_a => .pending_payloads_a,
+        .pending_b => .pending_payloads_b,
+        else => unreachable,
+    };
+}
 
 const Storage = @This();
 
@@ -153,9 +178,10 @@ fn checkMeta(self: *const Storage, reader: *Sqlite.Reader) !void {
         try batch.put(.meta, meta_id_mode_key, &id_mode);
         return self.store.commit(&batch);
     }
-    if (buf.items.len != 1 or buf.items[0] != format_version) {
+    if (buf.items.len != 1 or (buf.items[0] != 1 and buf.items[0] != format_version)) {
         return error.UnsupportedFormat;
     }
+    const version = buf.items[0];
 
     if (try reader.get(.meta, meta_id_mode_key, self.allocator, &buf) == false or buf.items.len != 1) {
         return error.InvalidData;
@@ -163,6 +189,27 @@ fn checkMeta(self: *const Storage, reader: *Sqlite.Reader) !void {
     if (buf.items[0] != @backingInt(self.id_mode)) {
         return error.IdModeMismatch;
     }
+
+    if (version == 1) {
+        // Last, so a database we refuse keeps its version and its queue: an
+        // older version can still open it (the tables Sqlite.open adds are
+        // new ones, which it ignores).
+        try self.convertV1();
+    }
+}
+
+// Version 1 changes have no payload flag: replace and patch get one (none),
+// right after the op. In SQL, in one commit with the version: a big queue
+// never goes through memory. || makes text of blobs, without changing a byte,
+// and the cast makes it a blob again.
+fn convertV1(self: *const Storage) !void {
+    var batch: Sqlite.Batch = .init(self.allocator);
+    defer batch.deinit();
+    inline for (.{ "pending_a", "pending_b" }) |table| {
+        try batch.exec("update " ++ table ++ " set v = cast(substr(v, 1, 1) || x'00' || substr(v, 2) as blob) where substr(v, 1, 1) != x'00'");
+    }
+    try batch.put(.meta, meta_format_key, &[_]u8{format_version});
+    try self.store.commit(&batch);
 }
 
 // The DocRef part of a pending key.
@@ -215,41 +262,64 @@ pub fn parseDoc(self: *const Storage, key: []const u8, value: []const u8) !Store
     }
 }
 
-pub fn queueUpsert(self: *Storage, allocator: Allocator, doc: *const DocRef, facets: fdb.Facets) !void {
-    const data = try encodeUpsert(allocator, facets);
+// A null or empty payload means the document has none.
+pub fn queueUpsert(self: *Storage, allocator: Allocator, doc: *const DocRef, facets: fdb.Facets, payload: ?[]const u8) !void {
+    const p = upsertPayload(facets, payload);
+    const data = try encodeUpsert(allocator, facets, p != null);
     defer allocator.free(data);
-    return self.queue(doc, data);
+    return self.queue(doc, data, p);
 }
 
 pub fn queueDelete(self: *Storage, doc: *const DocRef) !void {
-    return self.queue(doc, &delete_change);
+    return self.queue(doc, &delete_change, null);
 }
 
-// Removes are applied before adds.
-pub fn queuePatch(self: *Storage, allocator: Allocator, doc: *const DocRef, add: fdb.Facets, remove: fdb.Facets) !void {
-    const data = try encodePatch(allocator, add, remove);
+// Removes are applied before adds. A null payload keeps the document's, an
+// empty one removes it.
+pub fn queuePatch(self: *Storage, allocator: Allocator, doc: *const DocRef, add: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
+    const data = try encodePatch(allocator, add, remove, patchFlag(payload));
     defer allocator.free(data);
-    return self.queue(doc, data);
+    return self.queue(doc, data, patchPayload(payload));
 }
 
 const delete_change = [_]u8{@backingInt(Op.delete)};
 
-fn encodeUpsert(allocator: Allocator, facets: fdb.Facets) ![]u8 {
-    const list = facets.ptr[0..facets.len];
-    var payload_len: usize = 1;
-    for (list) |facet| {
-        payload_len += facetKeyLen(facet);
+// What goes in the pending payload table, if anything. Not the payload of a
+// document without facets: it's deleted.
+fn upsertPayload(facets: fdb.Facets, payload: ?[]const u8) ?[]const u8 {
+    if (facets.len == 0) {
+        return null;
     }
-    const data = try allocator.alloc(u8, payload_len);
+    const p = payload orelse return null;
+    return if (p.len == 0) null else p;
+}
+
+fn patchFlag(payload: ?[]const u8) PayloadFlag {
+    const p = payload orelse return .none;
+    return if (p.len == 0) .remove else .set;
+}
+
+fn patchPayload(payload: ?[]const u8) ?[]const u8 {
+    return if (patchFlag(payload) == .set) payload else null;
+}
+
+fn encodeUpsert(allocator: Allocator, facets: fdb.Facets, has_payload: bool) ![]u8 {
+    const list = facets.ptr[0..facets.len];
+    var data_len: usize = 2;
+    for (list) |facet| {
+        data_len += facetKeyLen(facet);
+    }
+    const data = try allocator.alloc(u8, data_len);
     data[0] = @backingInt(Op.replace);
-    var pos: usize = 1;
+    data[1] = @backingInt(if (has_payload) PayloadFlag.set else PayloadFlag.none);
+    var pos: usize = 2;
     for (list) |facet| {
         pos += writeFacetKey(data[pos..], facet);
     }
     return data;
 }
 
-fn encodePatch(allocator: Allocator, add: fdb.Facets, remove: fdb.Facets) ![]u8 {
+fn encodePatch(allocator: Allocator, add: fdb.Facets, remove: fdb.Facets, flag: PayloadFlag) ![]u8 {
     const adds = add.ptr[0..add.len];
     const removes = remove.ptr[0..remove.len];
 
@@ -265,10 +335,11 @@ fn encodePatch(allocator: Allocator, add: fdb.Facets, remove: fdb.Facets) ![]u8 
         return error.PatchTooLarge;
     }
 
-    const data = try allocator.alloc(u8, 5 + remove_len + add_len);
+    const data = try allocator.alloc(u8, patch_header_len + remove_len + add_len);
     data[0] = @backingInt(Op.patch);
-    std.mem.writeInt(u32, data[1..5], @intCast(remove_len), .little);
-    var pos: usize = 5;
+    data[1] = @backingInt(flag);
+    std.mem.writeInt(u32, data[2..6], @intCast(remove_len), .little);
+    var pos: usize = patch_header_len;
     for (removes) |facet| {
         pos += writeFacetKey(data[pos..], facet);
     }
@@ -278,7 +349,10 @@ fn encodePatch(allocator: Allocator, add: fdb.Facets, remove: fdb.Facets) ![]u8 
     return data;
 }
 
-fn queue(self: *Storage, doc: *const DocRef, data: []const u8) !void {
+// op, payload flag, removes' length
+const patch_header_len = 6;
+
+fn queue(self: *Storage, doc: *const DocRef, data: []const u8, payload: ?[]const u8) !void {
     const ref = doc.slice();
     var buf: [@sizeOf(DocRef) + seq_len]u8 = undefined;
     @memcpy(buf[0..ref.len], ref);
@@ -289,7 +363,14 @@ fn queue(self: *Storage, doc: *const DocRef, data: []const u8) !void {
     // Taken with the lock held, so that a change can't end up in a later
     // update than one queued after it.
     std.mem.writeInt(u64, key[ref.len..][0..seq_len], self.pending_seq.fetchAdd(1, .monotonic), .big);
-    return self.store.put(self.pending_queued, key, data);
+    const p = payload orelse return self.store.put(self.pending_queued, key, data);
+
+    // both or neither
+    var batch: Sqlite.Batch = .init(self.allocator);
+    defer batch.deinit();
+    try batch.put(self.pending_queued, key, data);
+    try batch.put(payloadTable(self.pending_queued), key, p);
+    return self.store.commit(&batch);
 }
 
 // Changes to several documents, queued together: they end up in the same
@@ -305,6 +386,8 @@ pub const Changes = struct {
         key: []u8,
         ref_len: usize,
         data: []const u8,
+        // for the pending payload table
+        payload: ?[]const u8,
     };
 
     pub fn init(storage: *Storage, allocator: Allocator) Changes {
@@ -319,24 +402,26 @@ pub const Changes = struct {
         return self.list.items.len;
     }
 
-    pub fn upsert(self: *Changes, doc: *const DocRef, facets: fdb.Facets) !void {
-        return self.add(doc, try encodeUpsert(self.arena.allocator(), facets));
+    pub fn upsert(self: *Changes, doc: *const DocRef, facets: fdb.Facets, payload: ?[]const u8) !void {
+        const p = upsertPayload(facets, payload);
+        return self.add(doc, try encodeUpsert(self.arena.allocator(), facets, p != null), p);
     }
 
-    pub fn patch(self: *Changes, doc: *const DocRef, add_: fdb.Facets, remove: fdb.Facets) !void {
-        return self.add(doc, try encodePatch(self.arena.allocator(), add_, remove));
+    pub fn patch(self: *Changes, doc: *const DocRef, add_: fdb.Facets, remove: fdb.Facets, payload: ?[]const u8) !void {
+        return self.add(doc, try encodePatch(self.arena.allocator(), add_, remove, patchFlag(payload)), patchPayload(payload));
     }
 
     pub fn delete(self: *Changes, doc: *const DocRef) !void {
-        return self.add(doc, &delete_change);
+        return self.add(doc, &delete_change, null);
     }
 
-    fn add(self: *Changes, doc: *const DocRef, data: []const u8) !void {
+    fn add(self: *Changes, doc: *const DocRef, data: []const u8, payload: ?[]const u8) !void {
         const a = self.arena.allocator();
         const ref = doc.slice();
         const key = try a.alloc(u8, ref.len + seq_len);
         @memcpy(key[0..ref.len], ref);
-        try self.list.append(a, .{ .key = key, .ref_len = ref.len, .data = data });
+        const p = if (payload) |p| try a.dupe(u8, p) else null;
+        try self.list.append(a, .{ .key = key, .ref_len = ref.len, .data = data, .payload = p });
     }
 
     // Queues everything in one commit. On success, the list is empty again.
@@ -362,12 +447,16 @@ pub const Changes = struct {
                 std.mem.writeInt(u64, change.key[change.ref_len..][0..seq_len], seq, .big);
                 seq += 1;
                 try batch.put(storage.pending_queued, change.key, change.data);
+                if (change.payload) |p| {
+                    try batch.put(payloadTable(storage.pending_queued), change.key, p);
+                }
             }
             try storage.store.commit(&batch);
         }
 
         self.list = .empty;
-        _ = self.arena.reset(.retain_capacity);
+        // A batch of big payloads isn't kept for the next, smaller one.
+        _ = self.arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
     }
 };
 
@@ -390,19 +479,21 @@ fn writeFacetKey(buf: []u8, facet: fdb.Facet) usize {
 
 // What an update applies. Changes queued from now on go to the other queue.
 pub fn getPendingDocuments(self: *Storage, allocator: Allocator, schema: *const Schema) !PendingDocumentIterator {
-    var reader = try self.store.reader();
-    errdefer reader.deinit();
+    {
+        var reader = try self.store.reader();
+        errdefer reader.deinit();
 
-    const unfinished = blk: {
-        var it = reader.iterator(self.pending_upgrade);
-        defer it.deinit();
-        break :blk try it.next() != null;
-    };
-    if (unfinished) {
-        // a previous update failed after the swap, it has to be done again
-        return .init(self, allocator, schema, reader);
+        const unfinished = blk: {
+            var it = reader.iterator(self.pending_upgrade);
+            defer it.deinit();
+            break :blk try it.next() != null;
+        };
+        if (unfinished) {
+            // a previous update failed after the swap, it has to be done again
+            return .init(self, allocator, schema, reader);
+        }
+        reader.deinit();
     }
-    reader.deinit();
 
     {
         self.pending_mutex.lockUncancelable(self.io);
@@ -416,8 +507,24 @@ pub fn getPendingDocuments(self: *Storage, allocator: Allocator, schema: *const 
     }
 
     // After the swap: nothing more can be added to what it reads.
-    reader = try self.store.reader();
+    var reader = try self.store.reader();
+    errdefer reader.deinit();
     return .init(self, allocator, schema, reader);
+}
+
+// The payload of each document (null if it has none), copied with allocator.
+// keys are what the documents are stored under: see payloadKey. More than
+// fdb.max_result_len bytes in all is error.ResultTooLarge.
+pub fn getPayloads(self: *Storage, allocator: Allocator, keys: []const []const u8, out: []?[]const u8) !void {
+    return self.store.getPayloads(keys, allocator, out, fdb.max_result_len);
+}
+
+// What a payload is stored under, for a raw id. In mapped id mode, it's the
+// key itself.
+pub fn payloadKey(id: u32) [4]u8 {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, id, .big);
+    return buf;
 }
 
 // Every committed document, see parseDoc.
@@ -470,6 +577,21 @@ const PendingDocumentIterator = struct {
     // what saveDocument writes, in mapped id mode
     value: std.ArrayList(u8) = .empty,
     existing: std.ArrayList(u8) = .empty,
+    // What the changes do to the document's payload.
+    payload: PayloadChange = .keep,
+    // Nothing to remove: a database that doesn't use payloads doesn't get a
+    // delete for every document an update replaces.
+    no_payloads: bool,
+
+    // Payloads aren't read: commit copies one from the pending payload table
+    // (which update only clears after), so a bulk load of big payloads isn't
+    // in memory.
+    const PayloadChange = union(enum) {
+        keep,
+        remove,
+        // the key (in the doc arena) of the pending change that set it
+        set: []const u8,
+    };
 
     // The facets point into the iterator and are valid until the next call
     // to next.
@@ -503,8 +625,10 @@ const PendingDocumentIterator = struct {
 
     fn init(storage: *Storage, allocator: Allocator, schema: *const Schema, reader_: Sqlite.Reader) !PendingDocumentIterator {
         var reader = reader_;
+        const no_payloads = try reader.isEmpty(.payloads);
         const it = reader.iterator(storage.pending_upgrade);
         return .{
+            .no_payloads = no_payloads,
             .storage = storage,
             .allocator = allocator,
             .schema = schema,
@@ -579,7 +703,8 @@ const PendingDocumentIterator = struct {
                 }
             }
 
-            try self.apply(first.value);
+            self.payload = .keep;
+            try self.apply(first);
             while (true) {
                 const entry = try self.it.next() orelse {
                     self.done = true;
@@ -590,7 +715,8 @@ const PendingDocumentIterator = struct {
                     try self.peek(entry);
                     break;
                 }
-                try self.apply(try self.doc_arena.allocator().dupe(u8, entry.value));
+                const a = self.doc_arena.allocator();
+                try self.apply(.{ .key = try a.dupe(u8, entry.key), .value = try a.dupe(u8, entry.value) });
             }
             self.encoded.clearRetainingCapacity();
             for (self.keys.items) |key| {
@@ -600,6 +726,12 @@ const PendingDocumentIterator = struct {
                 try self.encoded.appendSlice(self.allocator, key);
             }
             const new_facets: FacetKeys = .{ .buf = self.encoded.items };
+
+            // Written here, not by the caller: the payload can change when the
+            // facets don't.
+            if (existing != null or new_facets.buf.len != 0) {
+                try self.savePayload(doc_key);
+            }
 
             if (existing) |e| {
                 if (new_facets.buf.len == 0) {
@@ -619,40 +751,80 @@ const PendingDocumentIterator = struct {
         return null;
     }
 
-    // applies a change (a pending value) to keys
-    fn apply(self: *PendingDocumentIterator, value: []const u8) !void {
+    fn savePayload(self: *PendingDocumentIterator, doc_key: []const u8) !void {
+        // the keys are only valid until the next call to next
+        switch (self.payload) {
+            .keep => {},
+            .remove => if (self.no_payloads == false) {
+                try self.batch.delete(.payloads, try self.batch.dupe(doc_key));
+            },
+            .set => |from| try self.batch.copyPayload(
+                try self.batch.dupe(doc_key),
+                payloadTable(self.storage.pending_upgrade),
+                try self.batch.dupe(from),
+            ),
+        }
+    }
+
+    // applies a change (a pending entry, in the doc arena) to keys and
+    // payload
+    fn apply(self: *PendingDocumentIterator, entry: Sqlite.Entry) !void {
+        const value = entry.value;
         if (value.len == 0) {
             return error.InvalidData;
         }
 
         const keys = &self.keys;
         const op = std.enums.fromInt(Op, value[0]) orelse return error.InvalidData;
-        switch (op) {
-            .delete => keys.clearRetainingCapacity(),
-            .replace => {
-                keys.clearRetainingCapacity();
-                var facets: FacetKeys = .{ .buf = value[1..] };
-                while (try facets.next()) |key| {
-                    try keys.append(self.allocator, key);
-                }
-            },
-            .patch => {
-                if (value.len < 5) {
-                    return error.InvalidData;
-                }
-                const remove_len = std.mem.readInt(u32, value[1..5], .little);
-                if (value.len - 5 < remove_len) {
-                    return error.InvalidData;
-                }
-                var removes: FacetKeys = .{ .buf = value[5..][0..remove_len] };
-                while (try removes.next()) |key| {
-                    try self.removeFacet(key);
-                }
-                var adds: FacetKeys = .{ .buf = value[5 + remove_len ..] };
-                while (try adds.next()) |key| {
-                    try self.addFacet(key);
-                }
-            },
+        if (op == .delete) {
+            keys.clearRetainingCapacity();
+        } else {
+            if (value.len < 2) {
+                return error.InvalidData;
+            }
+            const flag = std.enums.fromInt(PayloadFlag, value[1]) orelse return error.InvalidData;
+            switch (op) {
+                .delete => unreachable,
+                .replace => {
+                    keys.clearRetainingCapacity();
+                    var facets: FacetKeys = .{ .buf = value[2..] };
+                    while (try facets.next()) |key| {
+                        try keys.append(self.allocator, key);
+                    }
+                    self.payload = switch (flag) {
+                        .none => .remove,
+                        .set => .{ .set = entry.key },
+                        .remove => return error.InvalidData,
+                    };
+                },
+                .patch => {
+                    if (value.len < patch_header_len) {
+                        return error.InvalidData;
+                    }
+                    const remove_len = std.mem.readInt(u32, value[2..6], .little);
+                    if (value.len - patch_header_len < remove_len) {
+                        return error.InvalidData;
+                    }
+                    var removes: FacetKeys = .{ .buf = value[patch_header_len..][0..remove_len] };
+                    while (try removes.next()) |key| {
+                        try self.removeFacet(key);
+                    }
+                    var adds: FacetKeys = .{ .buf = value[patch_header_len + remove_len ..] };
+                    while (try adds.next()) |key| {
+                        try self.addFacet(key);
+                    }
+                    switch (flag) {
+                        .none => {},
+                        .set => self.payload = .{ .set = entry.key },
+                        .remove => self.payload = .remove,
+                    }
+                },
+            }
+        }
+        if (keys.items.len == 0) {
+            // A document without facets doesn't exist, and its payload goes
+            // with it: a later change that brings it back starts without one.
+            self.payload = .remove;
         }
     }
 
@@ -747,6 +919,7 @@ const PendingDocumentIterator = struct {
     // Everything pending was applied.
     pub fn finish(self: *PendingDocumentIterator) !void {
         try self.batch.clear(self.storage.pending_upgrade);
+        try self.batch.clear(payloadTable(self.storage.pending_upgrade));
     }
 };
 

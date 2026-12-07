@@ -30,6 +30,7 @@ const Config = extern struct {
     text_attributes_len: u32,
     id_mode: u8, // fdb.IdMode
     sync: u8, // Sqlite.Sync
+    payload_mode: u8, // fdb.PayloadMode
 };
 
 const Clause = extern struct {
@@ -57,6 +58,8 @@ const QueryC = extern struct {
     facets: [*]const FacetRequest,
     facets_len: u32,
     text: String,
+    results: u8, // Query.Results
+    format: u8, // Query.Format
 };
 
 const Value = extern struct {
@@ -83,6 +86,9 @@ const Result = extern struct {
     panels_len: u32,
     partial: u8,
     text_ignored: u8,
+    payloads: [*]const String,
+    payloads_len: u32,
+    json: String,
     handle: ?*Query.Result,
 };
 
@@ -159,6 +165,7 @@ fn open(config: *const Config) !*Database {
         .text_attributes = text_attributes,
         .id_mode = std.enums.fromInt(fdb.IdMode, config.id_mode) orelse return error.InvalidIdMode,
         .sync = std.enums.fromInt(fdb.Sync, config.sync) orelse return error.InvalidSync,
+        .payload_mode = std.enums.fromInt(fdb.PayloadMode, config.payload_mode) orelse return error.InvalidPayloadMode,
     });
 }
 
@@ -181,14 +188,20 @@ export fn facetdb_close(db: *Database) void {
     db.deinit();
 }
 
+// NULL is no payload (insert) or keeps it (patch)
+fn toPayload(payload: ?*const String) ?[]const u8 {
+    const p = payload orelse return null;
+    return slice(p.*);
+}
+
 // C callers pass NULL with a len of 0
 fn toFacets(ptr: ?[*]const fdb.Facet, len: u32) fdb.Facets {
     if (len == 0) return .{ .len = 0, .ptr = &.{} };
     return .{ .len = len, .ptr = ptr.? };
 }
 
-export fn facetdb_insert(db: *Database, id: u32, list: ?[*]const fdb.Facet, len: u32) c_int {
-    db.insertDocument(id, toFacets(list, len)) catch |err| return code(err);
+export fn facetdb_insert(db: *Database, id: u32, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
+    db.insertDocument(id, toFacets(list, len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -199,8 +212,9 @@ export fn facetdb_patch(
     add_len: u32,
     remove: ?[*]const fdb.Facet,
     remove_len: u32,
+    payload: ?*const String,
 ) c_int {
-    db.patchDocument(id, toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
+    db.patchDocument(id, toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -209,8 +223,8 @@ export fn facetdb_delete(db: *Database, id: u32) c_int {
     return 0;
 }
 
-export fn facetdb_insert_key(db: *Database, key: String, list: ?[*]const fdb.Facet, len: u32) c_int {
-    db.insertKeyed(slice(key), toFacets(list, len)) catch |err| return code(err);
+export fn facetdb_insert_key(db: *Database, key: String, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
+    db.insertKeyed(slice(key), toFacets(list, len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -221,8 +235,9 @@ export fn facetdb_patch_key(
     add_len: u32,
     remove: ?[*]const fdb.Facet,
     remove_len: u32,
+    payload: ?*const String,
 ) c_int {
-    db.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
+    db.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -243,13 +258,13 @@ export fn facetdb_changes_free(changes: *Database.Changes) void {
     allocator.destroy(changes);
 }
 
-export fn facetdb_changes_insert(changes: *Database.Changes, id: u32, list: ?[*]const fdb.Facet, len: u32) c_int {
-    changes.insert(id, toFacets(list, len)) catch |err| return code(err);
+export fn facetdb_changes_insert(changes: *Database.Changes, id: u32, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
+    changes.insert(id, toFacets(list, len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
-export fn facetdb_changes_insert_key(changes: *Database.Changes, key: String, list: ?[*]const fdb.Facet, len: u32) c_int {
-    changes.insertKeyed(slice(key), toFacets(list, len)) catch |err| return code(err);
+export fn facetdb_changes_insert_key(changes: *Database.Changes, key: String, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
+    changes.insertKeyed(slice(key), toFacets(list, len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -260,8 +275,9 @@ export fn facetdb_changes_patch(
     add_len: u32,
     remove: ?[*]const fdb.Facet,
     remove_len: u32,
+    payload: ?*const String,
 ) c_int {
-    changes.patch(id, toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
+    changes.patch(id, toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -272,8 +288,9 @@ export fn facetdb_changes_patch_key(
     add_len: u32,
     remove: ?[*]const fdb.Facet,
     remove_len: u32,
+    payload: ?*const String,
 ) c_int {
-    changes.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len)) catch |err| return code(err);
+    changes.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -338,6 +355,8 @@ fn query(db: *Database, qc: *const QueryC) !Result {
         .clauses = clauses,
         .facets = facets,
         .text = slice(qc.text),
+        .results = std.enums.fromInt(Query.Results, qc.results) orelse return error.InvalidResults,
+        .format = std.enums.fromInt(Query.Format, qc.format) orelse return error.InvalidFormat,
     });
     errdefer handle.deinit();
 
@@ -366,6 +385,12 @@ fn query(db: *Database, qc: *const QueryC) !Result {
         k.* = string(key);
     }
 
+    // A missing payload is an empty one: an empty payload can't be stored.
+    const payloads = try arena.alloc(String, handle.payloads.len);
+    for (payloads, handle.payloads) |*p, payload| {
+        p.* = string(payload orelse "");
+    }
+
     return .{
         .total = handle.total,
         .generation = handle.generation,
@@ -377,6 +402,9 @@ fn query(db: *Database, qc: *const QueryC) !Result {
         .panels_len = @intCast(panels.len),
         .partial = @intFromBool(handle.partial),
         .text_ignored = @intFromBool(handle.text_ignored),
+        .payloads = payloads.ptr,
+        .payloads_len = @intCast(payloads.len),
+        .json = string(handle.json),
         .handle = handle,
     };
 }

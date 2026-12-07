@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
             });
         }
 
-        try changes.insert(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr });
+        try changes.insert(id, .{ .len = @intCast(facets.items.len), .ptr = facets.items.ptr }, null);
         count += 1;
         if (changes.len() == 1000) {
             try changes.commit();
