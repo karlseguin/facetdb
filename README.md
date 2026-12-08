@@ -59,7 +59,7 @@ for each brand and tag:
 int main(void) {
 	facetdb_string sorts[] = { S("price") };
 	facetdb_config config = {
-		.db_path = "shop.db",
+		.db_path = S("shop.db"),
 		.hierarchy_sep = '/',
 		.sort_fields = sorts, .sort_fields_len = 1,
 	};

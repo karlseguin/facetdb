@@ -2,12 +2,13 @@
 // libfacetdb.a, which has every symbol but facetdb_* local (its SQLite
 // doesn't clash with another one in the program).
 //
-// Every function that can fail returns 0 on success, or an error code that
-// facetdb_error_name turns into a name ("FacetTooLong", "UnknownSortField", ...).
+// Every function that can fail returns FACETDB_OK (0) on success, or one of
+// the FACETDB_ERR_* codes. facetdb_error_name turns a code into a name
+// ("FacetTooLong", "UnknownSortField", ...).
 //
-// Strings are length-prefixed and need not be null-terminated. Strings passed
-// in are only read during the call. Strings in a result are valid until it is
-// freed.
+// Strings are length-prefixed and need not be null-terminated, even the
+// database path. Strings passed in are only read during the call. Strings in a
+// result are valid until it is freed.
 //
 // A database can be used from multiple threads.
 #ifndef FACETDB_H
@@ -79,8 +80,8 @@ enum {
 };
 
 typedef struct {
-	const char *db_path; // the SQLite database file, null-terminated, created if missing
-	char hierarchy_sep;  // 0 for none, e.g. '/' makes "tea/green" a child of "tea"
+	facetdb_string db_path; // the SQLite database file, created if missing
+	char hierarchy_sep; // 0 for none, e.g. '/' makes "tea/green" a child of "tea"
 	// Facets with these names aren't indexed as sets. Their value is numeric
 	// and queries can sort by them.
 	const facetdb_string *sort_fields;
@@ -238,6 +239,50 @@ typedef struct {
 	void *handle; // private
 } facetdb_children_result;
 
+// Error codes. A code keeps its number in every version: new ones are added
+// at the end.
+#define FACETDB_OK                           0
+#define FACETDB_ERR_OUT_OF_MEMORY            1
+#define FACETDB_ERR_INVALID_ARGUMENT         2
+#define FACETDB_ERR_INVALID_ID_MODE          3
+#define FACETDB_ERR_INVALID_SYNC             4
+#define FACETDB_ERR_INVALID_PAYLOAD_MODE     5
+#define FACETDB_ERR_INVALID_ISOLATED_PATTERN 6
+#define FACETDB_ERR_INVALID_TEXT_FIELDS      7
+#define FACETDB_ERR_TOO_MANY_TEXT_FIELDS     8
+#define FACETDB_ERR_INVALID_HIERARCHY_SEP    9
+#define FACETDB_ERR_ID_MODE_MISMATCH         10
+#define FACETDB_ERR_UNSUPPORTED_FORMAT       11
+#define FACETDB_ERR_INVALID_DATA             12
+#define FACETDB_ERR_INVALID_HIERARCHY        13
+#define FACETDB_ERR_WRONG_ID_MODE            14
+#define FACETDB_ERR_INVALID_KEY              15
+#define FACETDB_ERR_KEY_TOO_LONG             16
+#define FACETDB_ERR_INVALID_FACET_NAME       17
+#define FACETDB_ERR_FACET_TOO_LONG           18
+#define FACETDB_ERR_NAME_TOO_LONG            19
+#define FACETDB_ERR_PATCH_TOO_LARGE          20
+#define FACETDB_ERR_INVALID_SORT_VALUE       21
+#define FACETDB_ERR_PAYLOAD_TOO_LONG         22
+#define FACETDB_ERR_INVALID_JSON             23
+#define FACETDB_ERR_UNKNOWN_SORT_FIELD       24
+#define FACETDB_ERR_ISOLATED_FACET           25
+#define FACETDB_ERR_NO_TEXT_FIELDS           26
+#define FACETDB_ERR_INVALID_RESULTS          27
+#define FACETDB_ERR_INVALID_FORMAT           28
+#define FACETDB_ERR_PAYLOADS_NOT_JSON        29
+#define FACETDB_ERR_RESULT_TOO_LARGE         30
+#define FACETDB_ERR_STORAGE_LOCKED           31
+#define FACETDB_ERR_STORAGE_FULL             32
+#define FACETDB_ERR_STORAGE_IO               33
+#define FACETDB_ERR_STORAGE_CORRUPTED        34
+#define FACETDB_ERR_STORAGE_CANT_OPEN        35
+#define FACETDB_ERR_STORAGE_NOT_A_DATABASE   36
+#define FACETDB_ERR_STORAGE_MEMORY           37
+#define FACETDB_ERR_STORAGE_UNKNOWN          38
+
+// The code's name, e.g. "UnknownSortField" for FACETDB_ERR_UNKNOWN_SORT_FIELD,
+// or "Unknown" for a code this version doesn't have. The string is static.
 const char *facetdb_error_name(int err);
 
 int facetdb_open(const facetdb_config *config, facetdb_database **out);

@@ -16,7 +16,7 @@ var threaded: std.Io.Threaded = .init_single_threaded;
 const String = fdb.String;
 
 const Config = extern struct {
-    db_path: [*:0]const u8,
+    db_path: String,
     hierarchy_sep: u8,
     sort_fields: [*]const String,
     sort_fields_len: u32,
@@ -109,8 +109,71 @@ const ChildrenHandle = struct {
     arena: std.heap.ArenaAllocator,
 };
 
-fn code(err: anyerror) c_int {
-    return @intFromError(err);
+// Every error the C API returns has a stable code: its index here, and the
+// header's FACETDB_ERR_* constant (src/c_test.zig checks they agree). Zig's
+// own error numbers depend on the whole build, so they can't be shown to
+// callers. A code is never renumbered or reused: add new errors at the end,
+// whatever their group.
+const codes = [_][:0]const u8{
+    "OK",
+    "OutOfMemory",
+    "InvalidArgument",
+    // opening
+    "InvalidIdMode",
+    "InvalidSync",
+    "InvalidPayloadMode",
+    "InvalidIsolatedPattern",
+    "InvalidTextFields",
+    "TooManyTextFields",
+    "InvalidHierarchySep",
+    "IdModeMismatch",
+    "UnsupportedFormat",
+    "InvalidData",
+    "InvalidHierarchy",
+    // changes
+    "WrongIdMode",
+    "InvalidKey",
+    "KeyTooLong",
+    "InvalidFacetName",
+    "FacetTooLong",
+    "NameTooLong",
+    "PatchTooLarge",
+    "InvalidSortValue",
+    "PayloadTooLong",
+    "InvalidJson",
+    // queries
+    "UnknownSortField",
+    "IsolatedFacet",
+    "NoTextFields",
+    "InvalidResults",
+    "InvalidFormat",
+    "PayloadsNotJson",
+    "ResultTooLarge",
+    // SQLite
+    "StorageLocked",
+    "StorageFull",
+    "StorageIO",
+    "StorageCorrupted",
+    "StorageCantOpen",
+    "StorageNotADatabase",
+    "StorageMemory",
+    "StorageUnknown",
+};
+
+// err's error set must be a concrete one (not anyerror), so that an error
+// without a code is a compile error rather than a surprise at run time.
+fn code(err: anytype) c_int {
+    switch (err) {
+        inline else => |e| return comptime codeOf(@errorName(e)),
+    }
+}
+
+fn codeOf(comptime name: []const u8) c_int {
+    @setEvalBranchQuota(10_000);
+    for (codes, 0..) |c, i| {
+        if (std.mem.eql(u8, c, name)) return i;
+    }
+    @compileError("error." ++ name ++ " has no code in c.zig's codes (and facetdb.h)");
 }
 
 fn slice(s: String) []const u8 {
@@ -123,8 +186,8 @@ fn string(s: []const u8) String {
 }
 
 export fn facetdb_error_name(err: c_int) [*:0]const u8 {
-    if (err == 0) return "OK";
-    return @errorName(@errorFromInt(@as(@Int(.unsigned, @bitSizeOf(anyerror)), @intCast(err))));
+    if (err < 0 or err >= codes.len) return "Unknown";
+    return codes[@intCast(err)];
 }
 
 export fn facetdb_open(config: *const Config, out: **Database) c_int {
@@ -134,6 +197,13 @@ export fn facetdb_open(config: *const Config, out: **Database) c_int {
 }
 
 fn open(config: *const Config) !*Database {
+    // SQLite, like the OS, wants a null-terminated path. One with a NUL in it
+    // would silently open a different file.
+    const path = slice(config.db_path);
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidArgument;
+    const db_path = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(db_path);
+
     // Database.init dupes the sort field names and isolated patterns.
     const sort_fields = try allocator.alloc([]const u8, config.sort_fields_len);
     defer allocator.free(sort_fields);
@@ -156,7 +226,7 @@ fn open(config: *const Config) !*Database {
     const text_attributes = try strings(config.text_attributes, config.text_attributes_len);
     defer allocator.free(text_attributes);
     return Database.init(threaded.io(), allocator, .{
-        .db_path = std.mem.span(config.db_path),
+        .db_path = db_path,
         .hierarchy_sep = config.hierarchy_sep,
         .sort_fields = sort_fields,
         .isolated = isolated,

@@ -210,6 +210,29 @@ pub fn build(b: *std.Build) !void {
                 .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
             });
             test_step.dependOn(&b.addRunArtifact(tests).step);
+
+            // The C API, called through the header as C sees it.
+            const header = b.addTranslateC(.{
+                .target = target,
+                .optimize = optimize,
+                .root_source_file = b.path("include/facetdb.h"),
+            });
+            const c_tests = b.addTest(.{
+                .name = "test-c",
+                .use_llvm = if (self_hosted) null else true,
+                .root_module = b.createModule(.{
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .root_source_file = b.path("src/c_test.zig"),
+                    .imports = &.{
+                        .{ .name = "facetdb", .module = mod },
+                        .{ .name = "facetdb_h", .module = header.createModule() },
+                    },
+                }),
+                .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+            });
+            test_step.dependOn(&b.addRunArtifact(c_tests).step);
         }
     }
 }

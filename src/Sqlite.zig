@@ -130,15 +130,15 @@ pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync) !*Sqli
         // about 1KB in the tree, so it gets deep. With ~4KB payloads, reads
         // were 3x faster with a rowid (and ~10% slower with ~300B ones).
         const rowid = table == .payloads or table == .pending_payloads_a or table == .pending_payloads_b;
-        try exec(self.writer_conn, try std.fmt.bufPrintSentinel(&buf, "create table if not exists {t} (k blob primary key, v blob not null){s}", .{ table, if (rowid) "" else " without rowid" }, 0));
+        try exec(self.writer_conn, tableSql(&buf, "create table if not exists {t} (k blob primary key, v blob not null){s}", .{ table, if (rowid) "" else " without rowid" }));
     }
 
     for (std.enums.values(Table), 0..) |table, i| {
         var buf: [128]u8 = undefined;
-        self.put_stmts[i] = try prepare(self.writer_conn, try std.fmt.bufPrint(&buf, "insert or replace into {t} (k, v) values (?1, ?2)", .{table}));
-        self.delete_stmts[i] = try prepare(self.writer_conn, try std.fmt.bufPrint(&buf, "delete from {t} where k = ?1", .{table}));
-        self.clear_stmts[i] = try prepare(self.writer_conn, try std.fmt.bufPrint(&buf, "delete from {t}", .{table}));
-        self.copy_stmts[i] = try prepare(self.writer_conn, try std.fmt.bufPrint(&buf, "insert or replace into payloads (k, v) select ?1, v from {t} where k = ?2", .{table}));
+        self.put_stmts[i] = try prepare(self.writer_conn, tableSql(&buf, "insert or replace into {t} (k, v) values (?1, ?2)", .{table}));
+        self.delete_stmts[i] = try prepare(self.writer_conn, tableSql(&buf, "delete from {t} where k = ?1", .{table}));
+        self.clear_stmts[i] = try prepare(self.writer_conn, tableSql(&buf, "delete from {t}", .{table}));
+        self.copy_stmts[i] = try prepare(self.writer_conn, tableSql(&buf, "insert or replace into payloads (k, v) select ?1, v from {t} where k = ?2", .{table}));
     }
 
     self.reader_conn = try connect(self.path, sync, false);
@@ -146,9 +146,9 @@ pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync) !*Sqli
     self.get_stmts = try prepareGets(self.reader_conn);
     for (std.enums.values(Table), 0..) |table, i| {
         var buf: [128]u8 = undefined;
-        self.iter_stmts[i] = try prepare(self.reader_conn, try std.fmt.bufPrint(&buf, "select k, v from {t} order by k", .{table}));
+        self.iter_stmts[i] = try prepare(self.reader_conn, tableSql(&buf, "select k, v from {t} order by k", .{table}));
         // without reading a value, which can be a 16MB payload
-        self.empty_stmts[i] = try prepare(self.reader_conn, try std.fmt.bufPrint(&buf, "select 1 from {t} limit 1", .{table}));
+        self.empty_stmts[i] = try prepare(self.reader_conn, tableSql(&buf, "select 1 from {t} limit 1", .{table}));
     }
 
     // One pool connection now, rather than in the first query that returns
@@ -157,11 +157,17 @@ pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync) !*Sqli
     return self;
 }
 
+// Formats a statement about one of our tables. The longest is under 100
+// bytes, so a 128 byte buffer can't overflow.
+fn tableSql(buf: *[128]u8, comptime fmt: []const u8, args: anytype) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, fmt, args, 0) catch unreachable;
+}
+
 fn prepareGets(conn: *c.sqlite3) ![Table.count]*c.sqlite3_stmt {
     var stmts: [Table.count]*c.sqlite3_stmt = undefined;
     for (std.enums.values(Table), 0..) |table, i| {
         var buf: [128]u8 = undefined;
-        stmts[i] = try prepare(conn, try std.fmt.bufPrint(&buf, "select v from {t} where k = ?1", .{table}));
+        stmts[i] = try prepare(conn, tableSql(&buf, "select v from {t} where k = ?1", .{table}));
     }
     return stmts;
 }
