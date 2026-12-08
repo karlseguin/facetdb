@@ -164,7 +164,8 @@ pub fn build(b: *std.Build) !void {
         obj.bundle_compiler_rt = true;
         obj.bundle_ubsan_rt = true;
         // llvm-objcopy, unlike binutils', handles every arch and Mach-O, where
-        // C symbols have a leading underscore.
+        // C symbols have a leading underscore. Mach-O needs LLVM 20 or newer:
+        // older versions reject --keep-global-symbol for it.
         const localize = b.addSystemCommand(&.{ "llvm-objcopy", "--wildcard", "--keep-global-symbol=facetdb_*", "--keep-global-symbol=_facetdb_*" });
         if (optimize != .debug) {
             // keeps the symbol table, so profiles still name functions

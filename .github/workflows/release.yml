@@ -41,8 +41,12 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
       # zig build lib uses llvm-objcopy to make every symbol but facetdb_*
-      # local in libfacetdb.a.
-      - run: sudo apt-get update && sudo apt-get install -y llvm
+      # local in libfacetdb.a. Ubuntu's LLVM 18 rejects --keep-global-symbol
+      # for Mach-O; LLVM 20 is the first that supports it.
+      - run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 20
+          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
       - name: build
         env:
           # the release's tag, or the commit when run by hand
