@@ -67,7 +67,7 @@ doc_taken: usize = 0,
 doc_freed: std.ArrayList(u32) = .empty,
 
 // documents whose analyzed text changed (Config.text_fields)
-text_changes: std.ArrayList(KeyChange) = .empty,
+text_changes: std.ArrayList(TextChange) = .empty,
 
 // What outlives a single transition.
 pub const State = struct {
@@ -114,11 +114,20 @@ const Delta = struct {
     isolated: bool = false,
 };
 
-// A document's key or text.
+// A document's key.
 const KeyChange = struct {
     id: u32,
     // null removes it
     key: ?[]const u8,
+};
+
+// A document's text, already what the next generation keeps (ours until
+// commit, see tx): at startup every document has one, and a copy of each to
+// make them from later was 8MB of a 62K document load's peak.
+const TextChange = struct {
+    id: u32,
+    // null removes it
+    text: ?*const Snapshot.DocKey,
 };
 
 const DocChange = struct {
@@ -210,8 +219,14 @@ pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
     const old_text: []const u8 = if (was) |d| d.text else "";
     const new_text: []const u8 = if (now) |d| d.text else "";
     if (std.mem.eql(u8, old_text, new_text) == false) {
-        const owned = if (new_text.len == 0) null else try self.arena.allocator().dupe(u8, new_text);
-        try self.text_changes.append(allocator, .{ .id = id, .key = owned });
+        try self.text_changes.ensureUnusedCapacity(allocator, 1);
+        var doc_text: ?*const Snapshot.DocKey = null;
+        if (new_text.len != 0) {
+            const created = try Snapshot.DocKey.create(allocator, new_text);
+            try self.tx.created(created);
+            doc_text = created;
+        }
+        self.text_changes.appendAssumeCapacity(.{ .id = id, .text = doc_text });
     }
 
     for (self.sorts, 0..) |*list, field| {
@@ -454,6 +469,11 @@ pub fn finish(self: *Transition) !void {
 
         const old_set: ?*const Set = if (old_id) |id| old.set(id) else null;
         const new_set = try Set.apply(allocator, old_set, key, d.adds.items, d.removes.items);
+        // The set has them now. At startup these lists are everything that's
+        // indexed: kept until deinit, they'd be there next to the sets, the
+        // forward index and the rest of what's still to build.
+        d.adds.clearAndFree(allocator);
+        d.removes.clearAndFree(allocator);
 
         if (new_set.count == 0) {
             new_set.destroy(allocator);
@@ -628,11 +648,7 @@ fn buildTexts(self: *Transition) !Snapshot.Texts {
             try tx.dropped(existing);
             ptr.* = null;
         }
-        if (tc.key) |bytes| {
-            const doc_text = try Snapshot.DocKey.create(allocator, bytes);
-            try tx.created(doc_text);
-            ptr.* = doc_text;
-        }
+        ptr.* = tc.text;
     }
     return texts.finish(tx);
 }

@@ -1,6 +1,7 @@
 // The C API (see include/facetdb.h). A thin layer over Database: it converts
 // C structs to Zig ones and back, and errors to codes.
 const std = @import("std");
+const builtin = @import("builtin");
 const fdb = @import("facetdb");
 
 const Query = fdb.Query;
@@ -192,9 +193,23 @@ export fn facetdb_error_name(err: c_int) [*:0]const u8 {
 
 export fn facetdb_open(config: *const Config, out: **Database) c_int {
     const db = open(config) catch |err| return code(err);
+    trimHeap();
     out.* = db;
     return 0;
 }
+
+// Loading builds the indexes from lists a few times their size. They're freed
+// by now, but glibc keeps a freed page until everything after it in the heap
+// is free too, and the indexes were allocated in between: a database that
+// needs 30MB leaves the process with 70MB. This gives those pages back to
+// the OS (a few milliseconds, once).
+fn trimHeap() void {
+    if (comptime builtin.os.tag == .linux and builtin.abi.isGnu()) {
+        _ = malloc_trim(0);
+    }
+}
+
+extern "c" fn malloc_trim(pad: usize) c_int;
 
 fn open(config: *const Config) !*Database {
     // SQLite, like the OS, wants a null-terminated path. One with a NUL in it

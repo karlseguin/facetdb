@@ -2635,18 +2635,26 @@ test "text: without text fields, the empty facet name is a facet" {
     try testing.expectEqual("x", it.next().?.value);
 }
 
-test "query: selectFirst" {
+test "query: selectRange" {
     var prng: std.Random.DefaultPrng = .init(3);
     const random = prng.random();
     const lessThan = std.sort.asc(u32);
-    for (0..200) |_| {
+    for (0..600) |round| {
         var items: [300]u32 = undefined;
         const len = random.uintAtMost(usize, items.len);
-        for (items[0..len]) |*item| item.* = random.uintLessThan(u32, 50);
+        // few values (many equal), many values, already sorted and reversed
+        const values: u32 = if (round % 2 == 0) 50 else 100_000;
+        for (items[0..len]) |*item| item.* = random.uintLessThan(u32, values);
+        switch (round % 5) {
+            3 => std.mem.sortUnstable(u32, items[0..len], {}, lessThan),
+            4 => std.mem.sortUnstable(u32, items[0..len], {}, std.sort.desc(u32)),
+            else => {},
+        }
         var sorted = items;
         std.mem.sortUnstable(u32, sorted[0..len], {}, lessThan);
-        const n = random.uintAtMost(usize, len);
-        try testing.expectEqualSlices(u32, sorted[0..n], Query.selectFirst(u32, items[0..len], n, {}, lessThan));
+        const end = random.uintAtMost(usize, len);
+        const start = random.uintAtMost(usize, end);
+        try testing.expectEqualSlices(u32, sorted[start..end], Query.selectRange(u32, items[0..len], start, end, {}, lessThan));
     }
 }
 

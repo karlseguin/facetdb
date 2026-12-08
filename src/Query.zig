@@ -415,6 +415,11 @@ const Exec = struct {
                 if (matches.kind == .array or index.count == 0) {
                     break :blk false;
                 }
+                if (matches == self.snapshot.all) {
+                    // Nothing to test, and the leaves before the page are
+                    // skipped whole.
+                    break :blk true;
+                }
                 // Walking finds a match every index.count / matches.count
                 // steps (if what matches is spread evenly), and a step
                 // costs about 8 times what gathering one document does.
@@ -445,8 +450,8 @@ const Exec = struct {
         for (keys, hits) |*key, hit| {
             key.* = rankKey(hit, if (sorted) |index| index.get(hit.doc) else null, desc);
         }
-        const top = selectFirst(u128, keys, self.q.offset + out.len, {}, std.sort.asc(u128));
-        for (top[self.q.offset..], out) |key, *doc| {
+        const top = selectRange(u128, keys, self.q.offset, self.q.offset + out.len, {}, std.sort.asc(u128));
+        for (top, out) |key, *doc| {
             doc.* = rankKeyDoc(key, sorted != null and desc);
         }
     }
@@ -512,24 +517,38 @@ const Exec = struct {
     fn walk(self: *Exec, matches: *const Set, index: *const Sorted, out: []u32) void {
         var collector: Collector = .{ .skip = self.q.offset, .out = out };
 
+        // When every document matches, so does a whole leaf: the ones before
+        // the page are skipped by their length, which makes a deep page cost
+        // what the first one does.
+        const every = matches == self.snapshot.all;
+
         const leaves = index.leaves;
         if (self.q.sort.?.desc) {
             var l = leaves.len;
             while (l != 0) {
                 l -= 1;
                 const docs = leaves[l].slice();
+                if (every and collector.skip >= docs.len) {
+                    collector.skip -= docs.len;
+                    continue;
+                }
                 var i = docs.len;
                 while (i != 0) {
                     i -= 1;
-                    if (matches.contains(docs[i]) and collector.add(docs[i]) == false) {
+                    if ((every or matches.contains(docs[i])) and collector.add(docs[i]) == false) {
                         return;
                     }
                 }
             }
         } else {
             for (leaves) |leaf| {
-                for (leaf.slice()) |doc| {
-                    if (matches.contains(doc) and collector.add(doc) == false) {
+                const docs = leaf.slice();
+                if (every and collector.skip >= docs.len) {
+                    collector.skip -= docs.len;
+                    continue;
+                }
+                for (docs) |doc| {
+                    if ((every or matches.contains(doc)) and collector.add(doc) == false) {
                         return;
                     }
                 }
@@ -577,9 +596,14 @@ const Exec = struct {
     fn gather(self: *Exec, matches: *const Set, index: *const Sorted, out: []u32) !void {
         const desc = self.q.sort.?.desc;
 
+        const wanted = self.q.offset + out.len;
+        if (wanted * 8 >= matches.count) {
+            return self.gatherAll(matches, index, out);
+        }
+
         // The first offset + limit entries, as a heap with the last of them
         // at the root.
-        const heap = try self.scratch.alloc(Entry, self.q.offset + out.len);
+        const heap = try self.scratch.alloc(Entry, wanted);
         var len: usize = 0;
 
         var buf: [512]u32 = undefined;
@@ -632,6 +656,34 @@ const Exec = struct {
 
         std.mem.sortUnstable(Entry, heap, desc, Entry.before);
         for (heap[self.q.offset..], out) |entry, *doc| {
+            doc.* = entry.doc;
+        }
+    }
+
+    // A deep page: the heap would hold a good part of the matches, and every
+    // one that gets in costs a sift. So every match is looked up, and the
+    // page is selected out of them, which is linear (measured on 8.8K
+    // matches, the 300th page of 24: 450us as a heap, 35us selected).
+    fn gatherAll(self: *Exec, matches: *const Set, index: *const Sorted, out: []u32) !void {
+        const entries = try self.scratch.alloc(Entry, matches.count);
+        var len: usize = 0;
+
+        var buf: [512]u32 = undefined;
+        var it = matches.iterator();
+        while (true) {
+            const docs = it.next(&buf);
+            if (docs.len == 0) {
+                break;
+            }
+            for (docs, entries[len..][0..docs.len]) |doc, *entry| {
+                entry.* = .{ .value = index.get(doc), .doc = doc };
+            }
+            len += docs.len;
+        }
+        std.debug.assert(len == entries.len);
+
+        const page_entries = selectRange(Entry, entries, self.q.offset, self.q.offset + out.len, self.q.sort.?.desc, Entry.before);
+        for (page_entries, out) |entry, *doc| {
             doc.* = entry.doc;
         }
     }
@@ -876,48 +928,57 @@ const Exec = struct {
     }
 };
 
-// The first n of items, in order, without sorting all of them: a common
-// word matches 100K documents, a page is 20. Reorders items.
-pub fn selectFirst(comptime T: type, items: []T, n: usize, ctx: anytype, comptime before: fn (@TypeOf(ctx), T, T) bool) []T {
-    std.debug.assert(n <= items.len);
-    if (n * 4 >= items.len) {
-        std.mem.sortUnstable(T, items, ctx, before);
-        return items[0..n];
-    }
-    if (n == 0) {
-        return items[0..0];
-    }
+// items[start..end] of what sorting items would give, without sorting all of
+// them: a common word matches 100K documents, a page is 24. Reorders items.
+pub fn selectRange(comptime T: type, items: []T, start: usize, end: usize, ctx: anytype, comptime before: fn (@TypeOf(ctx), T, T) bool) []T {
+    std.debug.assert(start <= end and end <= items.len);
+    splitAt(T, items, start, ctx, before);
+    splitAt(T, items[start..], end - start, ctx, before);
+    const range = items[start..end];
+    std.mem.sortUnstable(T, range, ctx, before);
+    return range;
+}
 
-    // items[0..n] as a heap with the last of them at the root
-    const heap = items[0..n];
-    const Heap = struct {
-        fn siftDown(h: []T, start: usize, c: @TypeOf(ctx)) void {
-            var i = start;
-            while (true) {
-                var last = i;
-                const l = 2 * i + 1;
-                const r = l + 1;
-                if (l < h.len and before(c, h[last], h[l])) last = l;
-                if (r < h.len and before(c, h[last], h[r])) last = r;
-                if (last == i) return;
-                std.mem.swap(T, &h[i], &h[last]);
-                i = last;
+// Reorders items so that none of items[n..] is before any of items[0..n]
+// (quickselect, linear on average).
+fn splitAt(comptime T: type, items: []T, n: usize, ctx: anytype, comptime before: fn (@TypeOf(ctx), T, T) bool) void {
+    if (n == 0 or n >= items.len) {
+        return;
+    }
+    // What belongs at n is within items[lo..hi + 1].
+    var lo: isize = 0;
+    var hi: isize = @intCast(items.len - 1);
+    const k: isize = @intCast(n);
+    while (lo < hi) {
+        // The median of three, so that sorted or reversed items (documents
+        // are gathered by id, which values often follow) split in half.
+        const pivot = blk: {
+            const a = items[@intCast(lo)];
+            const b = items[@intCast(lo + @divFloor(hi - lo, 2))];
+            const c = items[@intCast(hi)];
+            if (before(ctx, a, b)) {
+                if (before(ctx, b, c)) break :blk b;
+                break :blk if (before(ctx, a, c)) c else a;
+            }
+            if (before(ctx, a, c)) break :blk a;
+            break :blk if (before(ctx, b, c)) c else b;
+        };
+        var i = lo;
+        var j = hi;
+        while (i <= j) {
+            while (before(ctx, items[@intCast(i)], pivot)) i += 1;
+            while (before(ctx, pivot, items[@intCast(j)])) j -= 1;
+            if (i <= j) {
+                std.mem.swap(T, &items[@intCast(i)], &items[@intCast(j)]);
+                i += 1;
+                j -= 1;
             }
         }
-    };
-    var i = n / 2;
-    while (i > 0) {
-        i -= 1;
-        Heap.siftDown(heap, i, ctx);
+        // items[lo..j + 1] <= pivot <= items[i..hi + 1], and what's between
+        // them is the pivot's equals.
+        if (j < k) lo = i;
+        if (k < i) hi = j;
     }
-    for (items[n..]) |item| {
-        if (before(ctx, item, heap[0])) {
-            heap[0] = item;
-            Heap.siftDown(heap, 0, ctx);
-        }
-    }
-    std.mem.sortUnstable(T, heap, ctx, before);
-    return heap;
 }
 
 const testing = @import("testing.zig");
