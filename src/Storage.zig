@@ -1,7 +1,9 @@
 const std = @import("std");
+
 const fdb = @import("facetdb");
 const Sqlite = @import("Sqlite.zig");
 
+const bytes = @import("bytes.zig");
 const text = @import("text.zig");
 const Sorted = @import("Sorted.zig");
 const Schema = @import("Snapshot.zig").Schema;
@@ -994,16 +996,16 @@ pub const FacetKeys = struct {
                 }
             }
 
-            var segments = std.mem.tokenizeScalar(u8, value, sep);
-            if (hasEmptySegment(value, sep) == false) {
-                // every key is a prefix of the raw key
-                while (segments.next()) |segment| {
-                    const end = @intFromPtr(segment.ptr) - @intFromPtr(key.ptr) + segment.len;
-                    try out.keys.append(allocator, key[0..end]);
-                }
+            // Without an empty segment, which is almost always, every key is a
+            // prefix of the raw key: they're found in one pass, and dropped
+            // if it turns out there's an empty one.
+            const mark = out.keys.items.len;
+            if (try prefixKeys(allocator, &out.keys, key, name_end + 1, sep)) {
                 continue;
             }
+            out.keys.shrinkRetainingCapacity(mark);
 
+            var segments = std.mem.tokenizeScalar(u8, value, sep);
             const scratch = &out.scratch;
             const start = scratch.items.len;
             scratch.appendSliceAssumeCapacity(key[0 .. name_end + 1]);
@@ -1038,7 +1040,7 @@ pub const FacetKeys = struct {
         // sorted keys makes diffing easier
         std.mem.sortUnstable([]const u8, keys, {}, struct {
             fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
+                return bytes.lessThan(a, b);
             }
         }.lessThan);
 
@@ -1060,23 +1062,23 @@ pub const FacetKeys = struct {
         any,
     };
 
-    fn hasEmptySegment(value: []const u8, sep: u8) bool {
-        if (value.len == 0) {
-            return true;
-        }
-        if (value[0] == sep or value[value.len - 1] == sep) {
-            return true;
-        }
-        // indexOfScalar is much faster than indexOf(&.{sep, sep})
-        var i: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, value, i, sep)) |pos| {
-            // can't be the last byte, we checked above
-            if (value[pos + 1] == sep) {
-                return true;
+    // Appends key's prefixes that end at a separator, then key, if no segment
+    // of its value (key[start..]) is empty. False, with only some of them
+    // appended, if one is.
+    fn prefixKeys(allocator: Allocator, keys: *std.ArrayList([]const u8), key: []const u8, start: usize, sep: u8) !bool {
+        var segment = start;
+        while (std.mem.indexOfScalarPos(u8, key, segment, sep)) |pos| {
+            if (pos == segment) {
+                return false;
             }
-            i = pos + 1;
+            try keys.append(allocator, key[0..pos]);
+            segment = pos + 1;
         }
-        return false;
+        if (segment == key.len) {
+            return false;
+        }
+        try keys.append(allocator, key);
+        return true;
     }
 
     // The keys are slices into the FacetKeys' buf and scratch. Reuse it

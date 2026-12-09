@@ -11,6 +11,7 @@
 // Until commit, nothing the current generation references is touched.
 const std = @import("std");
 
+const bytes = @import("bytes.zig");
 const paged = @import("paged.zig");
 const text = @import("text.zig");
 const tuning = @import("tuning.zig");
@@ -35,8 +36,12 @@ schema: *const Schema,
 state: *State,
 old: *const Snapshot,
 
-// set name => the documents to add and remove
-deltas: std.StringArrayHashMapUnmanaged(Delta) = .empty,
+// the documents to add to and remove from each set that changes, in the order
+// they were first seen: an index here is stable (refs and short hold them)
+deltas: std.ArrayList(Delta) = .empty,
+// The deltas' indexes, found by set name (KeyAdapter). Just the index: it's
+// 4 bytes an entry, and growing rehashes with the hashes in deltas.
+delta_index: std.HashMapUnmanaged(u32, void, IndexContext, std.hash_map.default_max_load_percentage) = .empty,
 // 4 byte names (text trigrams, see text.zig) => their index in deltas. They're
 // most of the lookups, and a u32 is much cheaper to hash and compare.
 short: std.HashMapUnmanaged(u32, u32, ShortContext, std.hash_map.default_max_load_percentage) = .empty,
@@ -103,8 +108,16 @@ pub const Doc = struct {
 };
 
 const Delta = struct {
+    // the set's name, ours (in arena)
+    key: []const u8,
+    hash: u64,
     adds: std.ArrayList(u32) = .empty,
     removes: std.ArrayList(u32) = .empty,
+    // How many added documents (addAll) are in this set: they're put in adds
+    // by finish, in id order.
+    deferred: u32 = 0,
+    // The last document addAll counted, to skip a duplicate key
+    last: u32 = none,
     // The set's slot in the next generation, known once finish has built it
     id: u32 = none,
     // The set's slot in the current generation, none if it doesn't exist.
@@ -130,10 +143,18 @@ const TextChange = struct {
     text: ?*const Snapshot.DocKey,
 };
 
+// refs[start..][0..len] is the document's forward entry. An added document's
+// (addAll) is followed by its isolated sets: refs[start..][0..adds] are the
+// sets finish adds it to.
 const DocChange = struct {
     id: u32,
     start: u32,
     len: u32,
+    adds: u32 = 0,
+
+    fn lessThan(_: void, a: DocChange, b: DocChange) bool {
+        return a.id < b.id;
+    }
 };
 
 // A ref is a slot id or, with this bit set, the index of the delta of a set
@@ -164,11 +185,12 @@ pub fn deinit(self: *Transition) void {
     if (self.committed == false) {
         self.tx.abort();
     }
-    for (self.deltas.values()) |*d| {
+    for (self.deltas.items) |*d| {
         d.adds.deinit(allocator);
         d.removes.deinit(allocator);
     }
     self.deltas.deinit(allocator);
+    self.delta_index.deinit(allocator);
     self.short.deinit(allocator);
     self.docs.deinit(allocator);
     self.refs.deinit(allocator);
@@ -186,7 +208,7 @@ pub fn deinit(self: *Transition) void {
 }
 
 pub fn isEmpty(self: *const Transition) bool {
-    if (self.deltas.count() != 0 or self.all_adds.items.len != 0 or self.all_removes.items.len != 0 or self.key_changes.items.len != 0 or self.text_changes.items.len != 0) {
+    if (self.deltas.items.len != 0 or self.all_adds.items.len != 0 or self.all_removes.items.len != 0 or self.key_changes.items.len != 0 or self.text_changes.items.len != 0) {
         return false;
     }
     for (self.sorts) |list| {
@@ -239,8 +261,11 @@ pub fn change(self: *Transition, id: u32, was: ?Doc, now: ?Doc) !void {
 }
 
 // A new document: it's added to every set, in whatever order its keys are.
-// Every key is appended to its delta's adds as it comes, so a duplicate is
-// one whose adds already end with this document.
+// It's only counted here: finish puts it in the sets' adds, going through the
+// documents in id order, so the adds are sorted whatever order documents came
+// in (at startup, mapped ids come in key order) and sized exactly. Its refs
+// are all pending (delta indexes), which is what finish needs, and which
+// buildForward resolves either way.
 fn addAll(self: *Transition, id: u32, keys: []const []const u8) !void {
     if (keys.len == 0) {
         return;
@@ -249,23 +274,36 @@ fn addAll(self: *Transition, id: u32, keys: []const []const u8) !void {
     try self.refs.ensureUnusedCapacity(allocator, keys.len);
     try self.docs.ensureUnusedCapacity(allocator, 1);
     const start = self.refs.items.len;
+    // The forward entry from the front of what's reserved, the isolated sets
+    // from the back, moved next to it after.
+    const reserved = self.refs.unusedCapacitySlice()[0..keys.len];
+    var forward: usize = 0;
+    var isolated: usize = 0;
     for (keys) |key| {
         const index = try self.delta(key);
-        const d = &self.deltas.values()[index];
-        if (endsWith(d.adds.items, id)) {
+        const d = &self.deltas.items[index];
+        if (d.last == id) {
             continue;
         }
-        try d.adds.append(allocator, id);
+        d.last = id;
+        d.deferred += 1;
         // The forward index is only for counting, which isolated sets are
         // never part of.
-        if (d.isolated == false) {
-            self.refs.appendAssumeCapacity(if (d.old == none) pending_ref | index else d.old);
+        if (d.isolated) {
+            isolated += 1;
+            reserved[keys.len - isolated] = pending_ref | index;
+        } else {
+            reserved[forward] = pending_ref | index;
+            forward += 1;
         }
     }
+    @memmove(reserved[forward..][0..isolated], reserved[keys.len - isolated ..]);
+    self.refs.items.len += forward + isolated;
     self.docs.appendAssumeCapacity(.{
         .id = id,
         .start = @intCast(start),
-        .len = @intCast(self.refs.items.len - start),
+        .len = @intCast(forward),
+        .adds = @intCast(forward + isolated),
     });
 }
 
@@ -279,7 +317,7 @@ fn removeAll(self: *Transition, id: u32, keys: []const []const u8) !void {
     try self.docs.ensureUnusedCapacity(allocator, 1);
     for (keys) |key| {
         const index = try self.delta(key);
-        const d = &self.deltas.values()[index];
+        const d = &self.deltas.items[index];
         if (endsWith(d.removes.items, id) == false) {
             try d.removes.append(allocator, id);
         }
@@ -304,7 +342,7 @@ fn diff(self: *Transition, id: u32, old_keys: []const []const u8, new_keys: []co
         else if (j == new_keys.len)
             .lt
         else
-            std.mem.order(u8, old_keys[i], new_keys[j]);
+            bytes.order(old_keys[i], new_keys[j]);
 
         switch (order) {
             .eq => {
@@ -313,13 +351,13 @@ fn diff(self: *Transition, id: u32, old_keys: []const []const u8, new_keys: []co
             },
             .lt => {
                 const index = try self.delta(old_keys[i]);
-                try self.deltas.values()[index].removes.append(allocator, id);
+                try self.deltas.items[index].removes.append(allocator, id);
                 changed = true;
                 i += 1;
             },
             .gt => {
                 const index = try self.delta(new_keys[j]);
-                try self.deltas.values()[index].adds.append(allocator, id);
+                try self.deltas.items[index].adds.append(allocator, id);
                 changed = true;
                 j += 1;
             },
@@ -338,7 +376,7 @@ fn diff(self: *Transition, id: u32, old_keys: []const []const u8, new_keys: []co
             }
             // A set that exists and that this document is in keeps its slot.
             // One that doesn't exist has a delta: we just added to it.
-            const ref = self.old.find(key) orelse (pending_ref | @as(u32, @intCast(self.deltas.getIndex(key).?)));
+            const ref = self.old.find(key) orelse (pending_ref | @as(u32, @intCast(self.findDelta(key).?)));
             self.refs.appendAssumeCapacity(ref);
         }
         self.docs.appendAssumeCapacity(.{
@@ -406,16 +444,82 @@ const ShortContext = struct {
 };
 
 fn deltaIndex(self: *Transition, key: []const u8) !u32 {
-    const gop = try self.deltas.getOrPut(self.allocator, key);
-    if (gop.found_existing == false) {
-        errdefer self.deltas.swapRemoveAt(gop.index);
-        gop.key_ptr.* = try self.arena.allocator().dupe(u8, key);
-        gop.value_ptr.* = .{
-            .old = self.old.find(key) orelse none,
-            .isolated = self.schema.isIsolatedKey(key),
-        };
+    const allocator = self.allocator;
+    try self.deltas.ensureUnusedCapacity(allocator, 1);
+    const hash = std.hash.Wyhash.hash(0, key);
+    const ctx: IndexContext = .{ .deltas = self.deltas.items };
+    const gop = try self.delta_index.getOrPutContextAdapted(allocator, key, KeyAdapter{ .deltas = self.deltas.items, .key_hash = hash }, ctx);
+    if (gop.found_existing) {
+        return gop.key_ptr.*;
     }
-    return @intCast(gop.index);
+    errdefer self.delta_index.removeByPtr(gop.key_ptr);
+    const owned = try self.arena.allocator().dupe(u8, key);
+    const index: u32 = @intCast(self.deltas.items.len);
+    gop.key_ptr.* = index;
+    self.deltas.appendAssumeCapacity(.{
+        .key = owned,
+        .hash = hash,
+        .old = self.old.find(key) orelse none,
+        .isolated = self.schema.isIsolatedKey(key),
+    });
+    return index;
+}
+
+fn findDelta(self: *const Transition, key: []const u8) ?u32 {
+    const adapter: KeyAdapter = .{ .deltas = self.deltas.items, .key_hash = std.hash.Wyhash.hash(0, key) };
+    return self.delta_index.getKeyAdapted(key, adapter);
+}
+
+const IndexContext = struct {
+    deltas: []const Delta,
+
+    pub fn hash(self: IndexContext, index: u32) u64 {
+        return self.deltas[index].hash;
+    }
+
+    pub fn eql(_: IndexContext, a: u32, b: u32) bool {
+        return a == b;
+    }
+};
+
+// Finds a delta's index by its set's name. The hash is the name's, computed
+// once by the caller.
+const KeyAdapter = struct {
+    deltas: []const Delta,
+    key_hash: u64,
+
+    pub fn hash(self: KeyAdapter, _: []const u8) u64 {
+        return self.key_hash;
+    }
+
+    pub fn eql(self: KeyAdapter, key: []const u8, index: u32) bool {
+        return std.mem.eql(u8, key, self.deltas[index].key);
+    }
+};
+
+// Puts the added documents (see addAll) in their sets' adds, in id order.
+// The docs are sorted here, buildForward needs them that way too.
+fn fillAdds(self: *Transition) !void {
+    const allocator = self.allocator;
+    const docs = self.docs.items;
+    if (std.sort.isSorted(DocChange, docs, {}, DocChange.lessThan) == false) {
+        std.mem.sortUnstable(DocChange, docs, {}, DocChange.lessThan);
+    }
+
+    const deltas = self.deltas.items;
+    for (deltas) |*d| {
+        // Precise: most sets are small, and a list's first growth would round
+        // them up to 16 ids.
+        if (d.deferred != 0) {
+            try d.adds.ensureTotalCapacityPrecise(allocator, d.adds.items.len + d.deferred);
+        }
+    }
+    const refs = self.refs.items;
+    for (docs) |doc| {
+        for (refs[doc.start..][0..doc.adds]) |ref| {
+            deltas[ref & ~pending_ref].adds.appendAssumeCapacity(doc.id);
+        }
+    }
 }
 
 const Structural = struct {
@@ -456,8 +560,11 @@ pub fn finish(self: *Transition) !void {
     var created: std.ArrayList(Created) = .empty;
     defer created.deinit(allocator);
 
+    try self.fillAdds();
+
     const sep = self.schema.hierarchy_sep;
-    for (self.deltas.keys(), self.deltas.values()) |key, *d| {
+    for (self.deltas.items) |*d| {
+        const key = d.key;
         sortDocs(d.adds.items);
         sortDocs(d.removes.items);
 
@@ -503,7 +610,7 @@ pub fn finish(self: *Transition) !void {
     // through memory in order.
     std.mem.sortUnstable(Created, created.items, {}, struct {
         fn lessThan(_: void, a: Created, b: Created) bool {
-            return std.mem.lessThan(u8, a.key, b.key);
+            return bytes.lessThan(a.key, b.key);
         }
     }.lessThan);
     for (created.items) |new| {
@@ -668,7 +775,8 @@ fn allocSlot(self: *Transition) u32 {
 
 // The slot a set will have in the next generation.
 fn nextId(self: *const Transition, key: []const u8) ?u32 {
-    if (self.deltas.getPtr(key)) |d| {
+    if (self.findDelta(key)) |index| {
+        const d = &self.deltas.items[index];
         return if (d.id == none) null else d.id;
     }
     return self.old.find(key);
@@ -684,10 +792,10 @@ fn buildChildren(self: *Transition, slots: *Snapshot.Slots.Editor, names: *std.A
 
     std.mem.sortUnstable(Structural, structural, {}, struct {
         fn lessThan(_: void, a: Structural, b: Structural) bool {
-            return switch (std.mem.order(u8, a.parent, b.parent)) {
+            return switch (bytes.order(a.parent, b.parent)) {
                 .lt => true,
                 .gt => false,
-                .eq => std.mem.lessThan(u8, a.key, b.key),
+                .eq => bytes.lessThan(a.key, b.key),
             };
         }
     }.lessThan);
@@ -775,7 +883,7 @@ fn buildChildren(self: *Transition, slots: *Snapshot.Slots.Editor, names: *std.A
 // change, or most of it might be changing.
 fn childPosition(snapshot: *const Snapshot, ids: []const u32, key: []const u8) usize {
     var hi: usize = 1;
-    while (hi <= ids.len and std.mem.lessThan(u8, snapshot.set(ids[hi - 1]).name(), key)) {
+    while (hi <= ids.len and bytes.lessThan(snapshot.set(ids[hi - 1]).name(), key)) {
         hi *= 2;
     }
     // ids[hi / 2 - 1] is less than key (or hi is 1), ids[hi - 1] isn't (or
@@ -784,7 +892,7 @@ fn childPosition(snapshot: *const Snapshot, ids: []const u32, key: []const u8) u
     hi = @min(hi - 1, ids.len);
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (std.mem.lessThan(u8, snapshot.set(ids[mid]).name(), key)) {
+        if (bytes.lessThan(snapshot.set(ids[mid]).name(), key)) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -911,11 +1019,8 @@ fn buildForward(self: *Transition) !Forward {
     if (docs.len == 0) {
         return old;
     }
-    std.mem.sortUnstable(DocChange, docs, {}, struct {
-        fn lessThan(_: void, a: DocChange, b: DocChange) bool {
-            return a.id < b.id;
-        }
-    }.lessThan);
+    // sorted by fillAdds
+    std.debug.assert(std.sort.isSorted(DocChange, docs, {}, DocChange.lessThan));
 
     var pages: Forward.Pages.Editor = try .init(allocator, old.pages);
     defer pages.deinit(allocator);
@@ -969,7 +1074,7 @@ fn buildForward(self: *Transition) !Forward {
             chunk.offsets[i] = n;
             if (g < group.len and group[g].id & (chunk_len - 1) == i) {
                 for (self.refs.items[group[g].start..][0..group[g].len]) |ref| {
-                    out[n] = if (ref & pending_ref == 0) ref else self.deltas.values()[ref & ~pending_ref].id;
+                    out[n] = if (ref & pending_ref == 0) ref else self.deltas.items[ref & ~pending_ref].id;
                     std.debug.assert(out[n] != none);
                     n += 1;
                 }
