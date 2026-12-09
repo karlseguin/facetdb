@@ -167,8 +167,12 @@ pub fn build(b: *std.Build) !void {
         // C symbols have a leading underscore. Mach-O needs LLVM 20 or newer:
         // older versions reject --keep-global-symbol for it.
         const localize = b.addSystemCommand(&.{ "llvm-objcopy", "--wildcard", "--keep-global-symbol=facetdb_*", "--keep-global-symbol=_facetdb_*" });
-        if (optimize != .debug) {
-            // keeps the symbol table, so profiles still name functions
+        // Debug info is most of the archive. The release strips it, keeping
+        // the symbol table so profiles still name functions. A local build
+        // for profiling keeps it (-Dstrip-debug=false), so they get lines and
+        // inlined frames too.
+        const strip_debug = b.option(bool, "strip-debug", "Strip debug info from libfacetdb.a (default: unless -Doptimize=Debug)") orelse (optimize != .debug);
+        if (strip_debug) {
             localize.addArg("--strip-debug");
         }
         localize.addFileArg(obj.getEmittedBin());

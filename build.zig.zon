@@ -10,8 +10,8 @@
     },
     .dependencies = .{
         .croaring = .{
-            .url = "https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.4.0.tar.gz",
-            .hash = "N-V-__8AAJvfIxLrY1izzVtyh4kf7VX7sJabwVe_UTAEtK4A",
+            .url = "https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.6.1.tar.gz",
+            .hash = "N-V-__8AAEQ1KhIsoS39jeFCdVHuOCJLAC6MhvuG82jsWkPA",
         },
         .sqlite = .{
             .url = "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip",
