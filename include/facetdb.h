@@ -10,6 +10,10 @@
 // database path. Strings passed in are only read during the call. Strings in a
 // result are valid until it is freed.
 //
+// Arrays passed in are a pointer and a _len. The pointer may be NULL when the
+// len is 0 (so a zeroed struct is a valid empty one), and is otherwise
+// InvalidArgument.
+//
 // A database can be used from multiple threads.
 #ifndef FACETDB_H
 #define FACETDB_H
@@ -141,7 +145,10 @@ typedef struct {
 	uint32_t limit;     // 0 for every value
 	uint32_t min_count; // values with fewer documents are left out (1 hides empty ones)
 	uint8_t order;      // FACETDB_ORDER_*
-	uint8_t disjunctive; // count as if the query had no clause for this facet
+	// 0 (a zeroed struct) counts as if the query had no clause for this facet,
+	// so a checkbox list still shows what ticking another value would add.
+	// Non-zero applies every clause, this facet's too.
+	uint8_t conjunctive;
 } facetdb_facet_request;
 
 // What identifies each document of a result.

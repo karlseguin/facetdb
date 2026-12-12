@@ -19,9 +19,10 @@ const String = fdb.String;
 const Config = extern struct {
     db_path: String,
     hierarchy_sep: u8,
-    sort_fields: [*]const String,
+    // Every array may be NULL when its len is 0.
+    sort_fields: ?[*]const String,
     sort_fields_len: u32,
-    isolated: ?[*]const String, // NULL when isolated_len is 0
+    isolated: ?[*]const String,
     isolated_len: u32,
     text_fields: ?[*]const String,
     text_fields_len: u32,
@@ -36,7 +37,7 @@ const Config = extern struct {
 
 const Clause = extern struct {
     name: String,
-    values: [*]const String,
+    values: ?[*]const String,
     values_len: u32,
 };
 
@@ -46,7 +47,8 @@ const FacetRequest = extern struct {
     limit: u32,
     min_count: u32,
     order: u8, // 0 = name, 1 = count
-    disjunctive: u8,
+    // 0, a zeroed struct's, is disjunctive like Query.Facet's default.
+    conjunctive: u8,
 };
 
 const QueryC = extern struct {
@@ -54,9 +56,9 @@ const QueryC = extern struct {
     offset: u32,
     sort_field: String, // len == 0 for no sort
     sort_desc: u8,
-    clauses: [*]const Clause,
+    clauses: ?[*]const Clause,
     clauses_len: u32,
-    facets: [*]const FacetRequest,
+    facets: ?[*]const FacetRequest,
     facets_len: u32,
     text: String,
     results: u8, // Query.Results
@@ -220,20 +222,10 @@ fn open(config: *const Config) !*Database {
     defer allocator.free(db_path);
 
     // Database.init dupes the sort field names and isolated patterns.
-    const sort_fields = try allocator.alloc([]const u8, config.sort_fields_len);
+    const sort_fields = try strings(config.sort_fields, config.sort_fields_len);
     defer allocator.free(sort_fields);
-    for (sort_fields, config.sort_fields[0..config.sort_fields_len]) |*field, s| {
-        field.* = slice(s);
-    }
-    const isolated = try allocator.alloc([]const u8, config.isolated_len);
+    const isolated = try strings(config.isolated, config.isolated_len);
     defer allocator.free(isolated);
-    if (config.isolated) |patterns| {
-        for (isolated, patterns[0..config.isolated_len]) |*pattern, s| {
-            pattern.* = slice(s);
-        }
-    } else if (config.isolated_len != 0) {
-        return error.InvalidArgument;
-    }
     const text_fields = try strings(config.text_fields, config.text_fields_len);
     defer allocator.free(text_fields);
     const text_categories = try strings(config.text_categories, config.text_categories_len);
@@ -257,16 +249,19 @@ fn open(config: *const Config) !*Database {
 // The slices of a C array of strings (which is NULL when len is 0). The caller
 // frees the result.
 fn strings(ptr: ?[*]const String, len: u32) ![]const []const u8 {
+    const list = try array(String, ptr, len);
     const out = try allocator.alloc([]const u8, len);
-    if (len == 0) return out;
-    const list = ptr orelse {
-        allocator.free(out);
-        return error.InvalidArgument;
-    };
-    for (out, list[0..len]) |*o, s| {
+    for (out, list) |*o, s| {
         o.* = slice(s);
     }
     return out;
+}
+
+// A C array, which is NULL when len is 0.
+fn array(comptime T: type, ptr: ?[*]const T, len: u32) ![]const T {
+    if (len == 0) return &.{};
+    const list = ptr orelse return error.InvalidArgument;
+    return list[0..len];
 }
 
 export fn facetdb_close(db: *Database) void {
@@ -279,14 +274,14 @@ fn toPayload(payload: ?*const String) ?[]const u8 {
     return slice(p.*);
 }
 
-// C callers pass NULL with a len of 0
-fn toFacets(ptr: ?[*]const fdb.Facet, len: u32) fdb.Facets {
-    if (len == 0) return .{ .len = 0, .ptr = &.{} };
-    return .{ .len = len, .ptr = ptr.? };
+fn toFacets(ptr: ?[*]const fdb.Facet, len: u32) !fdb.Facets {
+    const list = try array(fdb.Facet, ptr, len);
+    return .{ .len = len, .ptr = list.ptr };
 }
 
 export fn facetdb_insert(db: *Database, id: u32, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
-    db.insertDocument(id, toFacets(list, len), toPayload(payload)) catch |err| return code(err);
+    const facets = toFacets(list, len) catch |err| return code(err);
+    db.insertDocument(id, facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -299,7 +294,9 @@ export fn facetdb_patch(
     remove_len: u32,
     payload: ?*const String,
 ) c_int {
-    db.patchDocument(id, toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
+    const add_facets = toFacets(add, add_len) catch |err| return code(err);
+    const remove_facets = toFacets(remove, remove_len) catch |err| return code(err);
+    db.patchDocument(id, add_facets, remove_facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -309,7 +306,8 @@ export fn facetdb_delete(db: *Database, id: u32) c_int {
 }
 
 export fn facetdb_insert_key(db: *Database, key: String, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
-    db.insertKeyed(slice(key), toFacets(list, len), toPayload(payload)) catch |err| return code(err);
+    const facets = toFacets(list, len) catch |err| return code(err);
+    db.insertKeyed(slice(key), facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -322,7 +320,9 @@ export fn facetdb_patch_key(
     remove_len: u32,
     payload: ?*const String,
 ) c_int {
-    db.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
+    const add_facets = toFacets(add, add_len) catch |err| return code(err);
+    const remove_facets = toFacets(remove, remove_len) catch |err| return code(err);
+    db.patchKeyed(slice(key), add_facets, remove_facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -344,12 +344,14 @@ export fn facetdb_changes_free(changes: *Database.Changes) void {
 }
 
 export fn facetdb_changes_insert(changes: *Database.Changes, id: u32, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
-    changes.insert(id, toFacets(list, len), toPayload(payload)) catch |err| return code(err);
+    const facets = toFacets(list, len) catch |err| return code(err);
+    changes.insert(id, facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
 export fn facetdb_changes_insert_key(changes: *Database.Changes, key: String, list: ?[*]const fdb.Facet, len: u32, payload: ?*const String) c_int {
-    changes.insertKeyed(slice(key), toFacets(list, len), toPayload(payload)) catch |err| return code(err);
+    const facets = toFacets(list, len) catch |err| return code(err);
+    changes.insertKeyed(slice(key), facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -362,7 +364,9 @@ export fn facetdb_changes_patch(
     remove_len: u32,
     payload: ?*const String,
 ) c_int {
-    changes.patch(id, toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
+    const add_facets = toFacets(add, add_len) catch |err| return code(err);
+    const remove_facets = toFacets(remove, remove_len) catch |err| return code(err);
+    changes.patch(id, add_facets, remove_facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -375,7 +379,9 @@ export fn facetdb_changes_patch_key(
     remove_len: u32,
     payload: ?*const String,
 ) c_int {
-    changes.patchKeyed(slice(key), toFacets(add, add_len), toFacets(remove, remove_len), toPayload(payload)) catch |err| return code(err);
+    const add_facets = toFacets(add, add_len) catch |err| return code(err);
+    const remove_facets = toFacets(remove, remove_len) catch |err| return code(err);
+    changes.patchKeyed(slice(key), add_facets, remove_facets, toPayload(payload)) catch |err| return code(err);
     return 0;
 }
 
@@ -410,23 +416,23 @@ fn query(db: *Database, qc: *const QueryC) !Result {
     const sa = scratch.allocator();
 
     const clauses = try sa.alloc(Query.Clause, qc.clauses_len);
-    for (clauses, qc.clauses[0..qc.clauses_len]) |*clause, c| {
+    for (clauses, try array(Clause, qc.clauses, qc.clauses_len)) |*clause, c| {
         const values = try sa.alloc([]const u8, c.values_len);
-        for (values, c.values[0..c.values_len]) |*v, s| {
+        for (values, try array(String, c.values, c.values_len)) |*v, s| {
             v.* = slice(s);
         }
         clause.* = .{ .name = slice(c.name), .values = values };
     }
 
     const facets = try sa.alloc(Query.Facet, qc.facets_len);
-    for (facets, qc.facets[0..qc.facets_len]) |*facet, f| {
+    for (facets, try array(FacetRequest, qc.facets, qc.facets_len)) |*facet, f| {
         facet.* = .{
             .name = slice(f.name),
             .parent = slice(f.parent),
             .limit = f.limit,
             .min_count = f.min_count,
             .order = if (f.order == 1) .count else .name,
-            .disjunctive = f.disjunctive != 0,
+            .disjunctive = f.conjunctive == 0,
         };
     }
 

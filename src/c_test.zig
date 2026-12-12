@@ -92,3 +92,52 @@ test "c: a path with a NUL in it" {
     var db: ?*h.facetdb_database = null;
     try testing.expectEqual(h.FACETDB_ERR_INVALID_ARGUMENT, h.facetdb_open(&config, &db));
 }
+
+test "c: NULL arrays with a len of 0, and zeroed facet requests count disjunctively" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/db", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+
+    var config = std.mem.zeroes(h.facetdb_config);
+    config.db_path = str(path);
+    var db: ?*h.facetdb_database = null;
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_open(&config, &db));
+    defer h.facetdb_close(db);
+
+    const a = [_]h.facetdb_facet{.{ .name = str("brand"), .value = str("acme") }};
+    const z = [_]h.facetdb_facet{.{ .name = str("brand"), .value = str("zeta") }};
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_insert(db, 1, &a, a.len, null));
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_insert(db, 2, &z, z.len, null));
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_patch(db, 1, null, 0, null, 0, null));
+    try testing.expectEqual(h.FACETDB_ERR_INVALID_ARGUMENT, h.facetdb_insert(db, 3, null, 1, null));
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_update(db));
+
+    var query = std.mem.zeroes(h.facetdb_query);
+    var result = std.mem.zeroes(h.facetdb_result);
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_query_run(db, &query, &result));
+    try testing.expectEqual(2, result.total);
+    h.facetdb_result_free(&result);
+
+    query.clauses_len = 1;
+    try testing.expectEqual(h.FACETDB_ERR_INVALID_ARGUMENT, h.facetdb_query_run(db, &query, &result));
+
+    const values = [_]h.facetdb_string{str("acme")};
+    const clauses = [_]h.facetdb_clause{.{ .name = str("brand"), .values = &values, .values_len = values.len }};
+    var facets = [_]h.facetdb_facet_request{std.mem.zeroes(h.facetdb_facet_request)};
+    facets[0].name = str("brand");
+    facets[0].min_count = 1;
+    query.clauses = &clauses;
+    query.facets = &facets;
+    query.facets_len = facets.len;
+
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_query_run(db, &query, &result));
+    try testing.expectEqual(1, result.total);
+    try testing.expectEqual(2, result.panels[0].values_len);
+    h.facetdb_result_free(&result);
+
+    facets[0].conjunctive = 1;
+    try testing.expectEqual(h.FACETDB_OK, h.facetdb_query_run(db, &query, &result));
+    try testing.expectEqual(1, result.panels[0].values_len);
+    h.facetdb_result_free(&result);
+}
