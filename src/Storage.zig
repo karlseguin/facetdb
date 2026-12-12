@@ -563,6 +563,8 @@ const PendingDocumentIterator = struct {
     it: Sqlite.Iterator,
     batch: Sqlite.Batch,
     done: bool = false,
+    // reader and it are open
+    reading: bool = true,
 
     // Copies of what the current Action points to, reset on the next call to
     // next: the document's stored value and its pending changes.
@@ -585,9 +587,8 @@ const PendingDocumentIterator = struct {
     // delete for every document an update replaces.
     no_payloads: bool,
 
-    // Payloads aren't read: commit copies one from the pending payload table
-    // (which update only clears after), so a bulk load of big payloads isn't
-    // in memory.
+    // Payloads aren't read: commit moves one from the pending payload table,
+    // so a bulk load of big payloads isn't in memory.
     const PayloadChange = union(enum) {
         keep,
         remove,
@@ -642,8 +643,7 @@ const PendingDocumentIterator = struct {
     }
 
     pub fn deinit(self: *PendingDocumentIterator) void {
-        self.it.deinit();
-        self.reader.deinit();
+        self.endRead();
         self.batch.deinit();
         self.doc_arena.deinit();
         self.peek_key.deinit(self.allocator);
@@ -654,8 +654,20 @@ const PendingDocumentIterator = struct {
         self.existing.deinit(self.allocator);
     }
 
-    // Applies everything saved, deleted and finished, atomically.
+    fn endRead(self: *PendingDocumentIterator) void {
+        if (self.reading) {
+            self.reading = false;
+            self.it.deinit();
+            self.reader.deinit();
+        }
+    }
+
+    // Applies everything saved, deleted and finished, atomically. Nothing
+    // can be read after.
     pub fn commit(self: *PendingDocumentIterator) !void {
+        // While our read transaction is open, the commit's checkpoint can't
+        // copy the commit itself, which then stays in the WAL.
+        self.endRead();
         try self.storage.store.commit(&self.batch);
     }
 
@@ -760,7 +772,7 @@ const PendingDocumentIterator = struct {
             .remove => if (self.no_payloads == false) {
                 try self.batch.delete(.payloads, try self.batch.dupe(doc_key));
             },
-            .set => |from| try self.batch.copyPayload(
+            .set => |from| try self.batch.movePayload(
                 try self.batch.dupe(doc_key),
                 payloadTable(self.storage.pending_upgrade),
                 try self.batch.dupe(from),
@@ -918,9 +930,13 @@ const PendingDocumentIterator = struct {
         try self.batch.put(.docs, try self.batch.dupe(key), try self.batch.dupe(value));
     }
 
-    // Everything pending was applied.
+    // Everything pending was applied. The queue is cleared first, since the
+    // batch has its own copy of everything it writes: the documents then
+    // reuse its pages, and a bulk load doesn't leave the file twice its size
+    // (half of it free pages). Its payloads are read by the batch: they're
+    // moved one at a time, and the rest (superseded ones) cleared last.
     pub fn finish(self: *PendingDocumentIterator) !void {
-        try self.batch.clear(self.storage.pending_upgrade);
+        try self.batch.clearFirst(self.storage.pending_upgrade);
         try self.batch.clear(payloadTable(self.storage.pending_upgrade));
     }
 };

@@ -58,7 +58,7 @@ writer_mutex: Io.Mutex = .init,
 put_stmts: [Table.count]*c.sqlite3_stmt,
 delete_stmts: [Table.count]*c.sqlite3_stmt,
 clear_stmts: [Table.count]*c.sqlite3_stmt,
-// into payloads, from each table (see Batch.copyPayload)
+// into payloads, from each table (see Batch.movePayload)
 copy_stmts: [Table.count]*c.sqlite3_stmt,
 
 // Only 1 reader, with no mutex. The caller has to make sure it's only used by
@@ -116,6 +116,7 @@ pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync) !*Sqli
 
     self.writer_conn = try connect(path, sync, true);
     errdefer closeConn(self.writer_conn);
+    _ = c.sqlite3_wal_hook(self.writer_conn, walHook, null);
 
     const resolved: [*c]const u8 = c.sqlite3_db_filename(self.writer_conn, "main");
     if (resolved == null) {
@@ -193,14 +194,35 @@ fn connect(path: [:0]const u8, sync: Sync, create: bool) !*c.sqlite3 {
     // In WAL mode, NORMAL only fsyncs at checkpoints. (OFF never does, and an
     // OS crash can then corrupt the database.)
     try exec(conn, if (sync == .normal) "pragma synchronous = normal" else "pragma synchronous = full");
-    // Checkpoints are where NORMAL fsyncs. The default (every 1000 pages, ~4MB
-    // of WAL) makes single queued changes pay for one far too often.
-    try exec(conn, "pragma wal_autocheckpoint = 8192");
     // A big update grows the WAL past that, and SQLite keeps the file at its
     // largest unless told otherwise: truncate it back after a checkpoint.
+    // (The writer truncates it entirely after a big commit: see walHook.)
     try exec(conn, "pragma journal_size_limit = 67108864");
     return conn;
 }
+
+// Replaces the writer's autocheckpoint (the same threshold), called after
+// each commit with the WAL's size in pages. Past journal_size_limit, the WAL
+// is checkpointed and truncated now: otherwise a bulk load leaves a WAL as
+// big as itself until the next write, and then 64MB of it (which, on a tmpfs,
+// is RAM). Waiting for readers is fine: an update's own read transaction is
+// over by then, and the pool's only last for one query.
+fn walHook(_: ?*anyopaque, conn: ?*c.sqlite3, db: [*c]const u8, pages: c_int) callconv(.c) c_int {
+    if (pages < wal_checkpoint_pages) {
+        return c.SQLITE_OK;
+    }
+    const mode = if (pages > wal_truncate_pages) c.SQLITE_CHECKPOINT_TRUNCATE else c.SQLITE_CHECKPOINT_PASSIVE;
+    // Like the autocheckpoint, a checkpoint that can't finish isn't an error:
+    // the next commit tries again.
+    _ = c.sqlite3_wal_checkpoint_v2(conn, db, mode, null, null);
+    return c.SQLITE_OK;
+}
+
+// Checkpoints are where NORMAL fsyncs. SQLite's default (every 1000 pages,
+// ~4MB of WAL) makes single queued changes pay for one far too often.
+const wal_checkpoint_pages = 8192;
+// journal_size_limit, in (4KB) pages
+const wal_truncate_pages = 16384;
 
 // sqlite3_close_v2 doesn't finalize statements: with any left, the
 // connection lives on as a zombie, file and cache included. Finalizing all of
@@ -323,19 +345,25 @@ pub fn commit(self: *Sqlite, batch: *const Batch) !void {
             .delete => try run(self.delete_stmts[i], op.key, null),
             .clear => try run(self.clear_stmts[i], null, null),
             .sql => try exec(self.writer_conn, op.sql),
-            .copy_payload => {
-                const stmt = self.copy_stmts[@backingInt(op.from)];
-                defer _ = c.sqlite3_reset(stmt);
-                try bind(stmt, 1, op.key);
-                try bind(stmt, 2, op.value);
-                const rc = c.sqlite3_step(stmt);
-                if (rc != c.SQLITE_DONE) {
-                    return checkErr(rc);
+            .move_payload => {
+                const from = @backingInt(op.from);
+                {
+                    const stmt = self.copy_stmts[from];
+                    defer _ = c.sqlite3_reset(stmt);
+                    try bind(stmt, 1, op.key);
+                    try bind(stmt, 2, op.value);
+                    const rc = c.sqlite3_step(stmt);
+                    if (rc != c.SQLITE_DONE) {
+                        return checkErr(rc);
+                    }
+                    // the source has to be there
+                    if (c.sqlite3_changes(self.writer_conn) != 1) {
+                        return error.InvalidData;
+                    }
                 }
-                // the source has to be there
-                if (c.sqlite3_changes(self.writer_conn) != 1) {
-                    return error.InvalidData;
-                }
+                // Now, not when the table is cleared: the next payload reuses
+                // its pages, rather than the file growing by all of them.
+                try run(self.delete_stmts[from], op.value, null);
             },
         }
     }
@@ -420,9 +448,9 @@ pub const Batch = struct {
         table: Table,
         kind: Kind,
         key: []const u8 = "",
-        // copy_payload: the key of the value to copy
+        // move_payload: the key of the value to move
         value: []const u8 = "",
-        // copy_payload: the table it's in
+        // move_payload: the table it's in
         from: Table = .docs,
         sql: [:0]const u8 = "",
     };
@@ -432,8 +460,8 @@ pub const Batch = struct {
         delete,
         // removes every entry of the table
         clear,
-        // puts another table's value in payloads
-        copy_payload,
+        // puts another table's value in payloads, and deletes it there
+        move_payload,
         // a statement of its own (table is ignored)
         sql,
     };
@@ -459,11 +487,11 @@ pub const Batch = struct {
         return self.arena.allocator().dupe(u8, bytes);
     }
 
-    // Puts the value of `from_key` (in `from`) as `key`'s payload. It's
-    // read when the batch commits, so a big payload is never held in memory:
-    // the source must still be there then.
-    pub fn copyPayload(self: *Batch, key: []const u8, from: Table, from_key: []const u8) !void {
-        try self.ops.append(self.arena.allocator(), .{ .table = .payloads, .kind = .copy_payload, .key = key, .value = from_key, .from = from });
+    // Puts the value of `from_key` (in `from`) as `key`'s payload, and
+    // deletes it from `from`. It's read when the batch commits, so a big
+    // payload is never held in memory: the source must still be there then.
+    pub fn movePayload(self: *Batch, key: []const u8, from: Table, from_key: []const u8) !void {
+        try self.ops.append(self.arena.allocator(), .{ .table = .payloads, .kind = .move_payload, .key = key, .value = from_key, .from = from });
     }
 
     // Runs sql (which must outlive the batch) as part of the batch: for a
@@ -474,6 +502,13 @@ pub const Batch = struct {
 
     pub fn clear(self: *Batch, table: Table) !void {
         try self.ops.append(self.arena.allocator(), .{ .table = table, .kind = .clear });
+    }
+
+    // Clears the table before any other op of the batch, which then reuses
+    // the pages that frees instead of growing the file. Nothing in the batch
+    // may read the table.
+    pub fn clearFirst(self: *Batch, table: Table) !void {
+        try self.ops.insert(self.arena.allocator(), 0, .{ .table = table, .kind = .clear });
     }
 };
 
