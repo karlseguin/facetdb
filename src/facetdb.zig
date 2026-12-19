@@ -57,6 +57,10 @@ pub const max_payload_len = 16 * 1024 * 1024;
 // (Go's C.GoBytes does).
 pub const max_result_len = std.math.maxInt(i32);
 
+// Config.payload_cache_size's default (FACETDB_DEFAULT_PAYLOAD_CACHE_SIZE). A
+// test build makes it tiny: see tuning.
+pub const default_payload_cache_size: usize = @import("tuning.zig").payload_cache_size;
+
 pub const Facets = extern struct {
     len: u32,
     ptr: [*]const Facet,

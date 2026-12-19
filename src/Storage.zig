@@ -106,10 +106,11 @@ pending_upgrade: Table,
 pub const Options = struct {
     id_mode: fdb.IdMode = .raw,
     sync: Sqlite.Sync = .normal,
+    payload_cache_size: usize = 0,
 };
 
 pub fn init(io: Io, allocator: Allocator, path: [:0]const u8, opts: Options) !Storage {
-    const store = try Sqlite.open(io, allocator, path, opts.sync);
+    const store = try Sqlite.open(io, allocator, path, opts.sync, opts.payload_cache_size);
     errdefer store.close();
 
     var self: Storage = .{

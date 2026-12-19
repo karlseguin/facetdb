@@ -18,6 +18,8 @@
 const std = @import("std");
 const c = @import("sqlite_c");
 
+const PayloadCache = @import("PayloadCache.zig");
+
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -82,6 +84,8 @@ pool_slots: Io.Semaphore = .{ .permits = max_conns },
 // later, possibly after the process changed directory.
 path: [:0]const u8,
 sync: Sync,
+// null when the cache size is 0
+cache: ?*PayloadCache,
 
 const max_conns = 32;
 
@@ -90,8 +94,9 @@ const PoolConn = struct {
     get_stmt: *c.sqlite3_stmt,
 };
 
-// path is the database file, created if missing
-pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync) !*Sqlite {
+// path is the database file, created if missing. cache_size is the payload
+// cache's limit, in bytes (0 for none).
+pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync, cache_size: usize) !*Sqlite {
     const self = try allocator.create(Sqlite);
     errdefer allocator.destroy(self);
     self.* = .{
@@ -108,11 +113,17 @@ pub fn open(io: Io, allocator: Allocator, path: [:0]const u8, sync: Sync) !*Sqli
         .copy_stmts = undefined,
         .path = undefined,
         .sync = sync,
+        .cache = null,
     };
 
     // pool connections can always be given back
     try self.pool.ensureTotalCapacity(allocator, max_conns);
     errdefer self.pool.deinit(allocator);
+
+    if (cache_size != 0) {
+        self.cache = try PayloadCache.init(io, allocator, cache_size);
+    }
+    errdefer if (self.cache) |cache| cache.deinit();
 
     self.writer_conn = try connect(path, sync, true);
     errdefer closeConn(self.writer_conn);
@@ -240,22 +251,51 @@ pub fn close(self: *Sqlite) void {
         self.allocator.destroy(pc);
     }
     self.pool.deinit(self.allocator);
+    if (self.cache) |cache| cache.deinit();
     closeConn(self.reader_conn);
     closeConn(self.writer_conn);
     self.allocator.free(self.path);
     self.allocator.destroy(self);
 }
 
-// Looks up each key's payload in one read transaction, so they're all from
-// the same commit. out[i] is a copy of keys[i]'s (made with allocator), or
-// null if it has none. More than max_total bytes in all is
-// error.ResultTooLarge, before they're copied. Safe to call from any thread:
-// each call uses its own connection.
+// Looks up each key's payload, all as of the same commit. out[i] is a copy of
+// keys[i]'s (made with allocator), or null if it has none. More than
+// max_total bytes in all is error.ResultTooLarge. Safe to call from any
+// thread: each call uses its own connection, and the cache has its own locks.
 pub fn getPayloads(self: *Sqlite, keys: []const []const u8, allocator: Allocator, out: []?[]const u8, max_total: usize) !void {
     std.debug.assert(keys.len == out.len);
     if (keys.len == 0) {
         return;
     }
+    @memset(out, null);
+    var total: usize = 0;
+
+    // Before any SQLite read: see PayloadCache.
+    const cache = self.cache;
+    const epoch = if (cache) |cc| cc.begin() else 0;
+    // Cached keys are done, the others are read below.
+    const cached = try allocator.alloc(bool, keys.len);
+    defer allocator.free(cached);
+    @memset(cached, false);
+    var misses = keys.len;
+    if (cache) |cc| {
+        for (keys, out, cached) |key, *o, *hit| {
+            hit.* = try cc.get(epoch, key, allocator, o);
+            if (hit.*) {
+                misses -= 1;
+                total += if (o.*) |p| p.len else 0;
+                if (total > max_total) {
+                    freeAll(allocator, out);
+                    return error.ResultTooLarge;
+                }
+            }
+        }
+        if (misses == 0 and cc.unchanged(epoch)) {
+            return;
+        }
+    }
+    errdefer freeAll(allocator, out);
+
     const pc = try self.acquireConn();
     defer self.releaseConn(pc);
 
@@ -263,23 +303,53 @@ pub fn getPayloads(self: *Sqlite, keys: []const []const u8, allocator: Allocator
     // releaseConn drops the connection if this fails
     defer exec(pc.conn, "rollback") catch {};
 
-    const stmt = pc.get_stmt;
-    var total: usize = 0;
-    for (keys, out) |key, *o| {
-        defer _ = c.sqlite3_reset(stmt);
-        try bind(stmt, 1, key);
-        o.* = switch (c.sqlite3_step(stmt)) {
-            c.SQLITE_DONE => null,
-            c.SQLITE_ROW => blk: {
-                const value = column(stmt, 0);
-                total += value.len;
-                if (total > max_total) {
-                    return error.ResultTooLarge;
-                }
-                break :blk try allocator.dupe(u8, value);
-            },
-            else => |rc| return checkErr(rc),
-        };
+    for (keys, out, cached) |key, *o, hit| {
+        if (hit == false) {
+            o.* = try readPayload(pc.get_stmt, key, allocator, &total, max_total);
+            if (cache) |cc| cc.put(epoch, key, o.*);
+        }
+    }
+    // A commit changed payloads since the hits were found: they may be older
+    // than what was just read, so they're read again (in the same
+    // transaction).
+    const cache_ = cache orelse return;
+    if (misses == keys.len or cache_.unchanged(epoch)) {
+        return;
+    }
+    for (keys, out, cached) |key, *o, hit| {
+        if (hit) {
+            if (o.*) |p| {
+                total -= p.len;
+                allocator.free(p);
+            }
+            o.* = null;
+            o.* = try readPayload(pc.get_stmt, key, allocator, &total, max_total);
+        }
+    }
+}
+
+// key's payload (a copy), adding its length to total.
+fn readPayload(stmt: *c.sqlite3_stmt, key: []const u8, allocator: Allocator, total: *usize, max_total: usize) !?[]const u8 {
+    defer _ = c.sqlite3_reset(stmt);
+    try bind(stmt, 1, key);
+    return switch (c.sqlite3_step(stmt)) {
+        c.SQLITE_DONE => null,
+        c.SQLITE_ROW => {
+            const value = column(stmt, 0);
+            total.* += value.len;
+            if (total.* > max_total) {
+                return error.ResultTooLarge;
+            }
+            return try allocator.dupe(u8, value);
+        },
+        else => |rc| return checkErr(rc),
+    };
+}
+
+fn freeAll(allocator: Allocator, payloads: []?[]const u8) void {
+    for (payloads) |*p| {
+        if (p.*) |bytes| allocator.free(bytes);
+        p.* = null;
     }
 }
 
@@ -328,6 +398,13 @@ fn releaseConn(self: *Sqlite, pc: *PoolConn) void {
 pub fn put(self: *Sqlite, table: Table, key: []const u8, value: []const u8) !void {
     self.writer_mutex.lockUncancelable(self.io);
     defer self.writer_mutex.unlock(self.io);
+    const cache = if (table == .payloads) self.cache else null;
+    if (cache) |cc| cc.startWrite();
+    // after SQLite commits: see PayloadCache
+    defer if (cache) |cc| {
+        cc.invalidate(key);
+        cc.endWrite();
+    };
     try run(self.put_stmts[@backingInt(table)], key, value);
 }
 
@@ -335,6 +412,16 @@ pub fn put(self: *Sqlite, table: Table, key: []const u8, value: []const u8) !voi
 pub fn commit(self: *Sqlite, batch: *const Batch) !void {
     self.writer_mutex.lockUncancelable(self.io);
     defer self.writer_mutex.unlock(self.io);
+
+    // Queueing changes doesn't touch payloads, and leaves the cache alone.
+    const cache = if (batch.changesPayloads()) self.cache else null;
+    if (cache) |cc| cc.startWrite();
+    // After SQLite commits (or rolls back), so that a reader can't put back
+    // what it read before: see PayloadCache.
+    defer if (cache) |cc| {
+        invalidate(cc, batch);
+        cc.endWrite();
+    };
 
     try exec(self.writer_conn, "begin immediate");
     errdefer exec(self.writer_conn, "rollback") catch {};
@@ -368,6 +455,22 @@ pub fn commit(self: *Sqlite, batch: *const Batch) !void {
         }
     }
     try exec(self.writer_conn, "commit");
+}
+
+// Removes what the batch changes from the cache.
+fn invalidate(cache: *PayloadCache, batch: *const Batch) void {
+    for (batch.ops.items) |op| {
+        // Arbitrary SQL could do anything.
+        if ((op.kind == .clear and op.table == .payloads) or op.kind == .sql) {
+            cache.clear();
+            return;
+        }
+    }
+    for (batch.ops.items) |op| {
+        if (op.table == .payloads) {
+            cache.invalidate(op.key);
+        }
+    }
 }
 
 // A consistent view: every read sees the database as it was at the first
@@ -498,6 +601,16 @@ pub const Batch = struct {
     // change too big to go through memory.
     pub fn exec(self: *Batch, sql: [:0]const u8) !void {
         try self.ops.append(self.arena.allocator(), .{ .table = .meta, .kind = .sql, .sql = sql });
+    }
+
+    // Whether committing it can change what getPayloads returns.
+    fn changesPayloads(self: *const Batch) bool {
+        for (self.ops.items) |op| {
+            if (op.table == .payloads or op.kind == .sql) {
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn clear(self: *Batch, table: Table) !void {

@@ -70,6 +70,8 @@ enum {
 // The most bytes of payloads in a result, and the longest facetdb_result.json
 // (ResultTooLarge): a page of big payloads can be more.
 #define FACETDB_MAX_RESULT_LEN 2147483647
+// facetdb_config.payload_cache_size when it's 0: 64MB
+#define FACETDB_DEFAULT_PAYLOAD_CACHE_SIZE (64 * 1024 * 1024)
 
 // How durable a queued change is.
 enum {
@@ -123,6 +125,11 @@ typedef struct {
 	uint8_t id_mode; // FACETDB_ID_*
 	uint8_t sync;    // FACETDB_SYNC_*
 	uint8_t payload_mode; // FACETDB_PAYLOAD_*
+	// The most memory, in bytes, that recently returned payloads are kept in,
+	// so that queries don't read them from SQLite again. 0 for the default
+	// (FACETDB_DEFAULT_PAYLOAD_CACHE_SIZE), negative for no cache. An update
+	// only drops the payloads it changes.
+	int64_t payload_cache_size;
 } facetdb_config;
 
 // Values within a clause are OR'd, clauses are AND'd.

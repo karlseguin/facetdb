@@ -8,6 +8,10 @@ id_mode: fdb.IdMode = .raw,
 // what writes check and whether queries can return payloads as JSON. So
 // json_checked only vouches for payloads written while it's set.
 payload_mode: fdb.PayloadMode = .bytes,
+// The most memory, in bytes, that recently returned payloads (and the absence
+// of one) are kept in, so that queries don't read them from SQLite again. 0
+// for no cache. An update only invalidates the payloads it changes.
+payload_cache_size: usize = fdb.default_payload_cache_size,
 
 // Facts with these name's are not indexed as a set. Their value are numeric
 // and they can be used to sort the query results

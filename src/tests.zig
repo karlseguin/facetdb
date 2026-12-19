@@ -2237,7 +2237,7 @@ test "database: format 1 with pending changes" {
         .{ 3, "\x00" },
     };
     {
-        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal, 0);
         defer store.close();
         try store.put(.meta, "v", &.{1});
         for (changes, 0..) |change, seq| {
@@ -2250,7 +2250,7 @@ test "database: format 1 with pending changes" {
 
     try testing.expectError(error.IdModeMismatch, TestDb.open(t.path, .mapped));
     {
-        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal, 0);
         defer store.close();
         var reader = try store.reader();
         defer reader.deinit();
@@ -2290,21 +2290,21 @@ test "database: format" {
     const other = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/other.db", .{base}, 0);
     defer testing.allocator.free(other);
     {
-        const store = try Sqlite.open(testing.io, testing.allocator, other, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, other, .normal, 0);
         defer store.close();
         try store.put(.meta, "something", "else");
     }
     try testing.expectError(error.UnsupportedFormat, TestDb.open(other, .raw));
 
     {
-        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal, 0);
         defer store.close();
         try store.put(.meta, "v", &.{99});
     }
     try testing.expectError(error.UnsupportedFormat, TestDb.open(t.path, .raw));
 
     {
-        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal, 0);
         defer store.close();
         try store.put(.meta, "v", &.{1});
     }
@@ -2323,7 +2323,7 @@ test "database: an interrupted update is finished" {
         // is the big-endian id + sequence => replace, no payload, then its
         // FacetKeys.
         const Sqlite = @import("Sqlite.zig");
-        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal);
+        const store = try Sqlite.open(testing.io, testing.allocator, t.path, .normal, 0);
         defer store.close();
         const value = [_]u8{ 1, 0 } ++ [_]u8{ 8, 0 } ++ "store\x00us".*;
         for ([_]u32{ 1, 2 }, 0..) |id, seq| {

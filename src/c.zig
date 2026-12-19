@@ -33,6 +33,8 @@ const Config = extern struct {
     id_mode: u8, // fdb.IdMode
     sync: u8, // Sqlite.Sync
     payload_mode: u8, // fdb.PayloadMode
+    // 0 for the default, negative for none
+    payload_cache_size: i64,
 };
 
 const Clause = extern struct {
@@ -243,6 +245,11 @@ fn open(config: *const Config) !*Database {
         .id_mode = std.enums.fromInt(fdb.IdMode, config.id_mode) orelse return error.InvalidIdMode,
         .sync = std.enums.fromInt(fdb.Sync, config.sync) orelse return error.InvalidSync,
         .payload_mode = std.enums.fromInt(fdb.PayloadMode, config.payload_mode) orelse return error.InvalidPayloadMode,
+        .payload_cache_size = switch (std.math.order(config.payload_cache_size, 0)) {
+            .eq => fdb.default_payload_cache_size,
+            .lt => 0,
+            .gt => std.math.cast(usize, config.payload_cache_size) orelse std.math.maxInt(usize),
+        },
     });
 }
 

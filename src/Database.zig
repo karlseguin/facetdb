@@ -28,6 +28,7 @@ pub fn init(io: Io, allocator: Allocator, config: fdb.Config) !*Database {
     const storage = try Storage.init(io, allocator, config.db_path, .{
         .id_mode = config.id_mode,
         .sync = config.sync,
+        .payload_cache_size = config.payload_cache_size,
     });
     errdefer storage.deinit();
 
